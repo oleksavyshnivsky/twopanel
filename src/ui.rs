@@ -1,15 +1,24 @@
-use crate::app::{App, Mode, Side, TextPrompt};
-use crate::fsops::{format_datetime, human_size};
+//! Rendering. Every function here takes `&App` (read-only) and a ratatui `Frame`
+//! and draws into it - this module never mutates application state, keeping the
+//! render step a pure function of `App` (mirrored each frame in `App::run`).
+
+use crate::app::{App, Mode, SearchKind, Side, TextPrompt};
+use crate::fsops::{entry_type_label, format_datetime, human_size};
+use crate::fsops::SortMode;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
     Frame,
 };
 use std::fs;
 use std::path::Path;
+use unicode_width::UnicodeWidthStr;
 
+/// Draws one full frame: a fixed vertical layout of header / panels / status line
+/// / hint line, then overlays whatever popup `app.mode` currently calls for on top
+/// (popups are drawn last so they visually sit above the base UI).
 pub fn draw(f: &mut Frame, app: &App) {
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -23,6 +32,8 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     draw_header(f, root[0], app);
 
+    // Panels always split the available width 50/50 - `events::infer_panel_from_mouse`
+    // relies on this same assumption for hit-testing mouse clicks.
     let panels = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -31,22 +42,63 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_panel(f, panels[0], app, Side::Left);
     draw_panel(f, panels[1], app, Side::Right);
     draw_status(f, root[2], app);
-    draw_hints(f, root[3]);
+    draw_hints(f, root[3], app);
 
     match &app.mode {
-        Mode::Mkdir(input) => draw_prompt(f, "New folder name:", input),
-        Mode::Rename(input) => draw_prompt(f, "Rename to:", input),
-        Mode::CreateFile(input) => draw_prompt(f, "New file name:", input),
+        Mode::Mkdir(input) => draw_prompt(f, &app.locale.tr("mkdir-title"), input),
+        Mode::Rename(input) => draw_prompt(f, &app.locale.tr("rename-title"), input),
+        Mode::CreateFile(input) => draw_prompt(f, &app.locale.tr("createfile-title"), input),
+        Mode::Search { kind, prompt } => draw_search_prompt(f, *kind, prompt),
         Mode::ConfirmDelete => draw_confirm(f, app),
         Mode::Message(msg) => draw_message(f, msg),
         Mode::QuickJump(sel) => draw_quickjump(f, app, *sel),
         Mode::ContextMenu(sel) => draw_context_menu(f, app, *sel),
         Mode::Preview(path) => draw_preview(f, path),
         Mode::ConfirmOverwrite { op, .. } => draw_overwrite_confirm(f, app, *op),
+        Mode::Help => draw_help(f),
         Mode::Normal => {}
     }
 }
 
+/// Truncates `text` to at most `max_width` terminal display columns, appending an
+/// ellipsis if anything was cut. Uses `UnicodeWidthStr` (not `chars().count()` or
+/// byte length) because some characters (e.g. CJK) occupy two display columns, so
+/// naive length-based truncation would either overflow the layout or cut mid-glyph.
+fn truncate_display(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut width = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let ch_width = UnicodeWidthStr::width(ch.to_string().as_str());
+        if width + ch_width > max_width {
+            break;
+        }
+        width += ch_width;
+        out.push(ch);
+    }
+    if out.len() < text.len() && !out.is_empty() {
+        // Text was cut - make room for the ellipsis by trimming trailing characters
+        // until the truncated text plus the ellipsis's one column both fit.
+        while UnicodeWidthStr::width(out.as_str()) > max_width.saturating_sub(1) {
+            let Some(ch) = out.chars().last() else { break; };
+            let ch_width = UnicodeWidthStr::width(ch.to_string().as_str());
+            if ch_width == 0 { break; }
+            out.pop();
+            if UnicodeWidthStr::width(out.as_str()) + 1 <= max_width {
+                break;
+            }
+        }
+        if UnicodeWidthStr::width(out.as_str()) + 1 <= max_width {
+            out.push('…');
+        }
+    }
+    out
+}
+
+/// Draws one directory panel: a bordered box titled with the current directory,
+/// a sortable column header row, and a scrolling list of entries.
 fn draw_panel(f: &mut Frame, area: Rect, app: &App, side: Side) {
     let panel = match side {
         Side::Left => &app.left,
@@ -61,69 +113,69 @@ fn draw_panel(f: &mut Frame, area: Rect, app: &App, side: Side) {
         Style::default().fg(Color::DarkGray)
     };
 
+    // One row of the inner area is used by the header, so entries only get the rest.
     let inner_height = area.height.saturating_sub(2) as usize;
+    let entries_height = inner_height.saturating_sub(1);
+    // Simple "scroll to keep the cursor visible" window: only slides forward once
+    // the selection would fall past the last visible row, and never scrolls back
+    // up past the top, so the list only moves when it actually needs to.
     let mut start = 0usize;
-    if panel.selected >= inner_height && inner_height > 0 {
-        start = panel.selected + 1 - inner_height;
+    if panel.selected >= entries_height && entries_height > 0 {
+        start = panel.selected + 1 - entries_height;
     }
 
-    let items: Vec<ListItem> = panel
-        .entries
-        .iter()
-        .skip(start)
-        .take(inner_height.max(1))
-        .enumerate()
-        .map(|(i, e)| {
-            let idx = i + start;
-            let selected = idx == panel.selected;
-            let marked = panel.selected_paths.contains(&e.path);
-            let label = if e.is_parent {
-                "..".to_string()
-            } else if e.is_dir {
-                format!("[{}]", e.name)
-            } else {
-                e.name.clone()
-            };
-            let size_str = if e.is_dir {
-                String::new()
-            } else {
-                human_size(e.size)
-            };
-            let time_str = if e.is_dir {
-                String::new()
-            } else {
-                format_datetime(e.modified)
-            };
-            let meta = if e.is_dir {
-                String::new()
-            } else {
-                format!(" {} {}", size_str, time_str)
-            };
-            let pad = area.width.saturating_sub(4) as usize;
-            let name_width = pad.saturating_sub(meta.len().max(1)).max(1);
-            let display_label = if label.len() > name_width {
-                label.chars().take(name_width.saturating_sub(1)).collect::<String>() + "…"
-            } else {
-                format!("{:<width$}", label, width = name_width)
-            };
-            let line = format!("{}{}", display_label, meta);
+    let name_col = area.width.saturating_sub(4) as usize;
+    let name_width = name_col.saturating_sub(35).max(8);
 
-            let mut style = if e.is_dir {
-                Style::default().fg(Color::LightBlue)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            if marked {
-                style = style.fg(Color::Yellow);
-            }
-            if selected && is_active {
-                style = style.bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD);
-            } else if selected {
-                style = style.add_modifier(Modifier::UNDERLINED);
-            }
-            ListItem::new(Line::from(Span::styled(line, style)))
-        })
-        .collect();
+    let base_style = Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD);
+    let active_style = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let col_style = |mode: SortMode| if panel.sort_mode == mode { active_style } else { base_style };
+    let col_label = |text: &str, mode: SortMode, desc: bool| {
+        if panel.sort_mode == mode {
+            format!("{}{}", text, if desc { " \u{25BC}" } else { " \u{25B2}" })
+        } else {
+            text.to_string()
+        }
+    };
+
+    let header_line = Line::from(vec![
+        Span::styled(format!("{:<name_width$}", col_label(&app.locale.tr("name"), SortMode::Name, false)), col_style(SortMode::Name)),
+        Span::raw(" "),
+        Span::styled(format!("{:<6}", col_label(&app.locale.tr("type"), SortMode::Type, false)), col_style(SortMode::Type)),
+        Span::raw(" "),
+        Span::styled(format!("{:>10}", col_label(&app.locale.tr("size"), SortMode::Size, true)), col_style(SortMode::Size)),
+        Span::raw(" "),
+        Span::styled(format!("{:>16}", col_label(&app.locale.tr("date"), SortMode::Date, true)), col_style(SortMode::Date)),
+    ]);
+
+    let mut items: Vec<ListItem> = vec![ListItem::new(header_line)];
+
+    items.extend(panel.entries.iter().skip(start).take(entries_height.max(1)).enumerate().map(|(i, e)| {
+        let idx = i + start;
+        let selected = idx == panel.selected;
+        let marked = panel.selected_paths.contains(&e.path);
+        let label = if e.is_parent { "..".to_string() } else if e.is_dir { format!("[{}]", e.name) } else { e.name.clone() };
+        let type_str = if e.is_parent { String::new() } else { entry_type_label(e) };
+        let size_str = if e.is_dir { String::new() } else { human_size(e.size) };
+        let time_str = if e.is_dir { String::new() } else { format_datetime(e.modified) };
+        let display_label = truncate_display(&label, name_width);
+        let line = format!("{:<name_width$} {:<6} {:>10} {:>16}", display_label, type_str, size_str, time_str);
+
+        let mut style = if e.is_dir {
+            Style::default().fg(Color::LightBlue)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        if marked {
+            style = style.fg(Color::Yellow);
+        }
+        if selected && is_active {
+            style = style.bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD);
+        } else if selected {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        ListItem::new(Line::from(Span::styled(line, style)))
+    }));
 
     let block = Block::default().borders(Borders::ALL).title(title).border_style(border_style);
     if let Some(err) = &panel.error {
@@ -137,6 +189,8 @@ fn draw_panel(f: &mut Frame, area: Rect, app: &App, side: Side) {
     }
 }
 
+/// Draws the top bar listing every open tab (left|right directory pair), with an
+/// asterisk marking the currently active one.
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let tab_label = if app.tabs.is_empty() {
         "[1]".to_string()
@@ -151,11 +205,14 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         }
         labels.join("   ")
     };
-    let text = format!("Tabs: {}", tab_label);
+    let text = format!("{}: {}", app.locale.tr("tab"), tab_label);
     let p = Paragraph::new(text).style(Style::default().fg(Color::Cyan));
     f.render_widget(p, area);
 }
 
+/// Draws the status line describing the entry currently under the cursor in the
+/// active panel (name, kind, size, date, full path), or just the current
+/// directory if the panel is empty.
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let panel = app.active_panel();
     let text = if let Some(e) = panel.current() {
@@ -179,12 +236,27 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(p, area);
 }
 
-fn draw_hints(f: &mut Frame, area: Rect) {
-    let text = "Tab:switch  ↑↓:move  Enter:open  Bksp:up  F2:rename  F5:copy  F6:move  F7:mkdir  F8/Del:delete  F9:drives  F10/q:quit";
+/// Draws the always-visible one-line keyboard shortcut cheat sheet at the bottom
+/// of the screen.
+fn draw_hints(f: &mut Frame, area: Rect, app: &App) {
+    let text = app.locale.tr("hints");
     let p = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
     f.render_widget(p, area);
 }
 
+/// Draws the Ctrl+F / Ctrl+Shift+F search popup - just a `draw_prompt` with a
+/// label that reflects which `SearchKind` is active.
+fn draw_search_prompt(f: &mut Frame, kind: SearchKind, prompt: &TextPrompt) {
+    let label = match kind {
+        SearchKind::Name => "Search by name",
+        SearchKind::Content => "Search file content",
+    };
+    draw_prompt(f, label, prompt);
+}
+
+/// Computes a `Rect` centered within `r`, sized to `pct_x`/`pct_y` percent of its
+/// width/height. Shared by every popup (prompts, confirmations, menus, preview) so
+/// they're all positioned consistently.
 fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -204,6 +276,9 @@ fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+/// Draws a single-line text input popup (used by Mkdir/Rename/CreateFile/Search),
+/// rendering a fake block cursor ('█') at `prompt.cursor` since ratatui has no
+/// built-in text-cursor widget.
 fn draw_prompt(f: &mut Frame, title: &str, prompt: &TextPrompt) {
     let area = centered_rect(60, 20, f.size());
     f.render_widget(Clear, area);
@@ -216,6 +291,7 @@ fn draw_prompt(f: &mut Frame, title: &str, prompt: &TextPrompt) {
     f.render_widget(p, area);
 }
 
+/// Draws the F8/Delete "are you sure?" confirmation popup.
 fn draw_confirm(f: &mut Frame, app: &App) {
     let area = centered_rect(50, 20, f.size());
     f.render_widget(Clear, area);
@@ -233,14 +309,33 @@ fn draw_confirm(f: &mut Frame, app: &App) {
     f.render_widget(p, area);
 }
 
+/// Draws a dismissible message popup, auto-detecting whether it looks like an
+/// error (by scanning for common error-ish substrings) purely to pick a red vs.
+/// white color scheme - there's no separate "is this an error" flag on `Mode::Message`.
 fn draw_message(f: &mut Frame, msg: &str) {
-    let area = centered_rect(60, 20, f.size());
+    let is_error = msg.to_lowercase().contains("error")
+        || msg.starts_with("Could not")
+        || msg.contains("failed");
+
+    // Size the box to fit the message so long errors aren't clipped.
+    let area = centered_rect(70, 60, f.size());
     f.render_widget(Clear, area);
-    let block = Block::default().borders(Borders::ALL).title(" Message (press any key) ");
-    let p = Paragraph::new(msg).block(block).style(Style::default().fg(Color::White));
+    let title = if is_error { " Error (press any key) " } else { " Message (press any key) " };
+    let border_color = if is_error { Color::Red } else { Color::White };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(border_color));
+    let text_color = if is_error { Color::Red } else { Color::White };
+    let p = Paragraph::new(msg)
+        .block(block)
+        .style(Style::default().fg(text_color))
+        .wrap(Wrap { trim: false });
     f.render_widget(p, area);
 }
 
+/// Draws the "this would overwrite existing files, continue?" popup shown by
+/// `events::do_copy`/`do_move` when a pending transfer collides with the destination.
 fn draw_overwrite_confirm(f: &mut Frame, app: &App, op: crate::app::TransferOp) {
     let area = centered_rect(55, 26, f.size());
     f.render_widget(Clear, area);
@@ -262,6 +357,7 @@ fn draw_overwrite_confirm(f: &mut Frame, app: &App, op: crate::app::TransferOp) 
     f.render_widget(p, area);
 }
 
+/// Draws the F9 drive/mount quick-jump list, highlighting the `sel`-th row.
 fn draw_quickjump(f: &mut Frame, app: &App, sel: usize) {
     let area = centered_rect(60, 60, f.size());
     f.render_widget(Clear, area);
@@ -285,15 +381,19 @@ fn draw_quickjump(f: &mut Frame, app: &App, sel: usize) {
     f.render_widget(list, area);
 }
 
+/// Draws the Ctrl+M / right-click context menu. Item order here must stay in
+/// sync with the index-based dispatch in `events::handle_context_menu`.
 fn draw_context_menu(f: &mut Frame, app: &App, sel: usize) {
-    let area = centered_rect(40, 35, f.size());
+    let area = centered_rect(40, 42, f.size());
     f.render_widget(Clear, area);
-    let items = vec![
-        "New Folder",
-        "New File",
-        "Open With",
-        "Add Tab Pair",
-        "Toggle Mark",
+    let items = [
+        app.locale.tr("new-folder"),
+        app.locale.tr("new-file"),
+        app.locale.tr("open-with"),
+        app.locale.tr("add-tab"),
+        app.locale.tr("toggle-mark"),
+        app.locale.tr("toggle-hidden"),
+        app.locale.tr("eject-drive"),
     ];
     let list: Vec<ListItem> = items
         .iter()
@@ -304,13 +404,17 @@ fn draw_context_menu(f: &mut Frame, app: &App, sel: usize) {
             } else {
                 Style::default()
             };
-            ListItem::new(Line::from(Span::styled(*text, style)))
+            ListItem::new(Line::from(Span::styled(text.clone(), style)))
         })
         .collect();
     let block = Block::default().borders(Borders::ALL).title(" Context ");
     f.render_widget(List::new(list).block(block), area);
 }
 
+/// Draws the F3 quick preview popup: the first 18 lines of the file if it's valid
+/// UTF-8 text, or a fallback message with the file's size if it looks binary/isn't
+/// decodable as text (no attempt is made to detect binary content up front - it's
+/// simpler and just as correct to let `read_to_string` fail and handle that).
 fn draw_preview(f: &mut Frame, path: &Path) {
     let area = centered_rect(70, 40, f.size());
     f.render_widget(Clear, area);
@@ -336,6 +440,38 @@ fn draw_preview(f: &mut Frame, path: &Path) {
         Err(_) => format!("Binary or non-text file: {}\n\nSize: {}", path.display(), human_size(fs::metadata(path).map(|m| m.len()).unwrap_or(0))),
     };
 
+    let p = Paragraph::new(text).block(block).style(Style::default().fg(Color::White));
+    f.render_widget(p, area);
+}
+
+/// Draws the F1 keyboard shortcut reference. Kept in one language (English)
+/// rather than wired through `Locale::tr`, since it's a long block of largely
+/// symbolic key names rather than short UI labels.
+fn draw_help(f: &mut Frame) {
+    let area = centered_rect(70, 80, f.size());
+    f.render_widget(Clear, area);
+    let block = Block::default().borders(Borders::ALL).title(" Keyboard shortcuts (any key closes) ");
+    let text = "\
+Navigation
+  \u{2191}/k \u{2193}/j       move cursor        Home/End      first/last entry
+  PageUp/Down    scroll a page      Tab           switch panel
+  Enter/l        open / enter dir   Backspace/h/\u{2190} go up a directory
+  Ctrl+PgUp/Dn   previous/next tab  Ctrl+T        new tab pair
+
+Files
+  Space          mark / unmark      Ctrl+\u{2191}/\u{2193}      mark / unmark + move
+  Ctrl+B         toggle recursive view
+  F2             rename             F3            quick preview
+  F4             cycle sort column  F5            copy to other panel
+  F6             move to other panel F7           new folder
+  F8/Delete      delete             F9            jump to drive/mount
+  Ctrl+F         search by name     Ctrl+Shift+F  search by content
+  Ctrl+H         toggle hidden      Ctrl+E        eject drive
+  Ctrl+M         context menu
+
+Other
+  Ctrl+L         switch language    F1            this help
+  F10/q          quit               Esc Esc       quit (double press)";
     let p = Paragraph::new(text).block(block).style(Style::default().fg(Color::White));
     f.render_widget(p, area);
 }

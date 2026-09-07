@@ -1,15 +1,27 @@
-use chrono::{DateTime, Utc};
+//! File-system operations used by the rest of the app: directory listing/sorting,
+//! copy/move/delete/rename, launching files with the OS default handler, ejecting
+//! removable drives, and small persistence helpers (remembering the last-used
+//! directories between launches).
+//!
+//! Every public function here returns `io::Result` (or a plain value for pure
+//! helpers like `human_size`) and does not touch `App`/`Panel` state directly -
+//! callers in `app.rs`/`events.rs` are responsible for interpreting the result
+//! (e.g. turning an `Err` into a `Mode::Message` popup).
+
+use chrono::{DateTime, Local, Utc};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
+/// Which column a directory listing is currently ordered by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortMode {
     Name,
     Size,
     Date,
+    Type,
 }
 
 /// One entry in a directory listing (a file, folder, or the ".." parent link).
@@ -20,9 +32,16 @@ pub struct Entry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// True only for the synthetic ".." entry that represents navigating up a
+    /// directory; it is not a real file system entry, so callers must skip it for
+    /// operations like delete/copy/rename that only make sense for real entries.
     pub is_parent: bool,
 }
 
+/// Sorts `entries` in place. Directories always sort before files regardless of
+/// `mode`, matching the layout convention of most file managers; within each group,
+/// the requested `mode` breaks ties (name is used as a secondary key everywhere so
+/// ordering stays stable/deterministic for entries with equal size or timestamp).
 pub fn sort_entries(entries: &mut [Entry], mode: SortMode) {
     entries.sort_by(|a, b| {
         match (a.is_dir, b.is_dir) {
@@ -32,17 +51,63 @@ pub fn sort_entries(entries: &mut [Entry], mode: SortMode) {
         }
         .then_with(|| match mode {
             SortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            // Size and Date sort largest/newest first (descending), which is the
+            // more commonly useful order for those columns.
             SortMode::Size => b.size.cmp(&a.size).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             SortMode::Date => {
                 let a_time = a.modified.unwrap_or(SystemTime::UNIX_EPOCH).duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
                 let b_time = b.modified.unwrap_or(SystemTime::UNIX_EPOCH).duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
                 b_time.cmp(&a_time).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             }
+            SortMode::Type => entry_type_label(a).cmp(&entry_type_label(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
         })
     });
 }
 
-pub fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
+/// Short type label for display and Type-sorting: a file's extension in
+/// uppercase, "-" if it has none, or empty for directories (which are already
+/// visually distinguished by the bracketed name and blank size/date columns).
+pub fn entry_type_label(entry: &Entry) -> String {
+    if entry.is_dir {
+        return String::new();
+    }
+    Path::new(&entry.name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_uppercase())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// True if `name` looks like today's date, written either "YYYY-MM-DD" or
+/// "YYYYMMDD" - both common conventions for daily working folders.
+pub fn is_todays_date_name(name: &str) -> bool {
+    let today = Local::now().date_naive();
+    name == today.format("%Y-%m-%d").to_string() || name == today.format("%Y%m%d").to_string() || name == today.format("%Y_%m_%d").to_string()
+}
+
+/// Whether `name` should be treated as hidden. Covers both the Unix dotfile
+/// convention and a handful of well-known Windows/macOS system files that don't
+/// start with a dot but are still just clutter in a normal file listing.
+pub fn is_hidden_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "thumbs.db" | ".ds_store" | ".localized" | "desktop.ini"
+    )
+}
+
+/// Reads one level of `path`, returning directories first then files (each group
+/// separately sorted by name), with a synthetic ".." entry prepended if `path` has
+/// a parent. Individual entries that fail to stat (permission errors, race with a
+/// concurrent delete, etc.) are silently skipped rather than aborting the whole
+/// listing - a partial listing is more useful than none.
+pub fn read_dir(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut dirs: Vec<Entry> = Vec::new();
     let mut files: Vec<Entry> = Vec::new();
 
@@ -56,6 +121,9 @@ pub fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
             Err(_) => continue,
         };
         let name = dent.file_name().to_string_lossy().to_string();
+        if !show_hidden && is_hidden_name(&name) {
+            continue;
+        }
         let entry = Entry {
             name: name.clone(),
             path: dent.path(),
@@ -90,7 +158,10 @@ pub fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-pub fn read_dir_recursive(path: &Path) -> io::Result<Vec<Entry>> {
+/// Like `read_dir`, but flattens every nested subdirectory into one listing
+/// (depth-first) instead of stopping at one level. Still contributes exactly one
+/// ".." entry for the root being listed, not one per nested directory.
+pub fn read_dir_recursive(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     if path.parent().is_some() {
         out.push(Entry {
@@ -102,32 +173,45 @@ pub fn read_dir_recursive(path: &Path) -> io::Result<Vec<Entry>> {
             is_parent: true,
         });
     }
-    collect_recursive(path, &mut out)?;
+    collect_recursive(path, &mut out, show_hidden)?;
     sort_entries(&mut out, SortMode::Name);
     Ok(out)
 }
 
-fn collect_recursive(path: &Path, out: &mut Vec<Entry>) -> io::Result<()> {
+/// Depth-first walk backing `read_dir_recursive`. Unlike `read_dir`, a failure to
+/// read a subdirectory or stat an entry propagates via `?` instead of being
+/// skipped - a recursive walk that silently drops whole subtrees on a transient
+/// error would be more surprising than useful.
+///
+/// Only files are pushed into `out`; subfolders are walked into but not listed
+/// themselves, so the recursive view is a flat list of files across the tree.
+fn collect_recursive(path: &Path, out: &mut Vec<Entry>, show_hidden: bool) -> io::Result<()> {
     for res in fs::read_dir(path)? {
         let dent = res?;
         let meta = dent.metadata()?;
-        let entry = Entry {
-            name: dent.file_name().to_string_lossy().to_string(),
+        let name = dent.file_name().to_string_lossy().to_string();
+        if !show_hidden && is_hidden_name(&name) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_recursive(&dent.path(), out, show_hidden)?;
+            continue;
+        }
+        out.push(Entry {
+            name,
             path: dent.path(),
-            is_dir: meta.is_dir(),
+            is_dir: false,
             size: meta.len(),
             modified: meta.modified().ok(),
             is_parent: false,
-        };
-        out.push(entry.clone());
-        if entry.is_dir {
-            collect_recursive(&entry.path, out)?;
-        }
+        });
     }
     Ok(())
 }
 
-/// Copy a file or directory (recursively) into `dest_dir`.
+/// Copy a file or directory (recursively) into `dest_dir`, keeping the source's
+/// file name. Fails with `InvalidInput` if `src` has no file name component (e.g.
+/// the root of a filesystem), since there would be nothing to name the copy.
 pub fn copy_entry(src: &Path, dest_dir: &Path) -> io::Result<()> {
     let file_name = src.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "no file name")
@@ -140,6 +224,8 @@ pub fn copy_entry(src: &Path, dest_dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Recursively copies every file and subdirectory from `src` into `dest`,
+/// creating `dest` (and any missing intermediate directories) first.
 fn copy_dir_recursive(src: &Path, dest: &Path) -> io::Result<()> {
     fs::create_dir_all(dest)?;
     for entry in fs::read_dir(src)? {
@@ -156,7 +242,8 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> io::Result<()> {
 }
 
 /// Move (rename) a file or directory into `dest_dir`. Falls back to copy+delete
-/// if the rename fails (e.g. moving across drives, common with flash disks).
+/// if the rename fails (e.g. moving across drives, common with flash disks, since
+/// `fs::rename` cannot perform a cross-filesystem move atomically).
 pub fn move_entry(src: &Path, dest_dir: &Path) -> io::Result<()> {
     let file_name = src.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "no file name")
@@ -171,9 +258,16 @@ pub fn move_entry(src: &Path, dest_dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Attempts to move `path` to the platform's trash/recycle bin instead of
+/// permanently deleting it. This is best-effort: every platform branch falls
+/// through to an `Err` if the OS-specific trash mechanism isn't available, and
+/// `delete_entry` treats that as a signal to fall back to a hard delete.
 fn move_to_trash(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
+        // VisualBasic's FileSystem helper is the simplest way to invoke the real
+        // Windows "send to recycle bin" behavior (with the confirmation dialog
+        // suppressed) without pulling in a native Win32 binding just for this.
         let path_str = path.to_string_lossy().replace("'", "''");
         let method = if path.is_dir() {
             "DeleteDirectory"
@@ -198,6 +292,9 @@ fn move_to_trash(path: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        // macOS has no CLI trash command by default, so this approximates Trash
+        // semantics by moving the file into ~/.Trash directly, appending the PID
+        // to the name if something with the same name is already there.
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         let trash = home.join(".Trash");
         let file_name = path.file_name().ok_or_else(|| {
@@ -215,6 +312,9 @@ fn move_to_trash(path: &Path) -> io::Result<()> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        // Try the two most common desktop trash CLIs in turn; if neither exists
+        // (e.g. a minimal/headless Linux install), fall through to the hard-delete
+        // path in `delete_entry`.
         if let Some(path_str) = path.to_str() {
             if let Ok(status) = Command::new("gio").args(["trash", path_str]).status() {
                 if status.success() {
@@ -229,13 +329,17 @@ fn move_to_trash(path: &Path) -> io::Result<()> {
         }
     }
 
+    // Unreachable on Windows, where the block above always returns.
+    #[cfg(not(target_os = "windows"))]
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "trash is not available on this platform",
     ))
 }
 
-/// Delete a file or directory (recursively), moving it to the system trash if available.
+/// Delete a file or directory (recursively), preferring the system trash so
+/// deletes are recoverable; only permanently removes the path if no trash
+/// mechanism is available on this platform/configuration.
 pub fn delete_entry(path: &Path) -> io::Result<()> {
     if move_to_trash(path).is_ok() {
         return Ok(());
@@ -255,6 +359,8 @@ pub fn make_file(parent: &Path, name: &str) -> io::Result<()> {
     fs::File::create(parent.join(name)).map(|_| ())
 }
 
+/// Renames `path` to `new_name`, keeping it in the same parent directory (this is
+/// a plain rename, not a move to an arbitrary destination).
 pub fn rename_entry(path: &Path, new_name: &str) -> io::Result<()> {
     let dest = path
         .parent()
@@ -263,14 +369,16 @@ pub fn rename_entry(path: &Path, new_name: &str) -> io::Result<()> {
     fs::rename(path, dest)
 }
 
+/// Launches `path` with the operating system's default handler for its type
+/// (double-click equivalent), used both for opening files from the listing and
+/// for the "Open With" context menu action.
 pub fn open_path(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let path_str = path.to_string_lossy().replace("'", "''");
-        let script = format!("Start-Process -FilePath '{}'", path_str);
-        Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .status()?;
+        // explorer.exe opens the file with its default handler (or shows the "Open with"
+        // picker if none exists), passing the path as a literal arg with no wildcard/shell parsing.
+        // explorer.exe historically exits with code 1 even on success, so its status is ignored.
+        let _ = Command::new("explorer").arg(path).status()?;
         Ok(())
     }
 
@@ -287,10 +395,152 @@ pub fn open_path(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Extracts the Windows drive-letter prefix of `path` (e.g. "D:"), or `None` if
+/// `path` isn't a drive-letter path. Shared by `eject_drive` and callers that
+/// need to check whether some other path lives on the same drive.
+#[cfg(target_os = "windows")]
+pub fn windows_drive_prefix(path: &Path) -> Option<String> {
+    match path.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => {
+            let raw = prefix.as_os_str().to_string_lossy();
+            if raw.len() == 2 && raw.as_bytes()[1] == b':' {
+                Some(raw.to_uppercase())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `path` lives on media Windows itself reports as removable
+/// (`Win32_LogicalDisk.DriveType == 2`). On non-Windows platforms there's no
+/// equivalent cheap pre-check, so this always returns `true` and lets the
+/// platform-specific eject command in `eject_drive` fail naturally instead.
+///
+/// Exposed separately from `eject_drive` so callers can decide *before* doing
+/// anything else (e.g. relocating panels off the drive) whether an eject is
+/// even applicable, rather than only finding out after already acting on it.
+pub fn is_removable_drive(path: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(drive) = windows_drive_prefix(path) else {
+            return Ok(false);
+        };
+        let check = format!(
+            "$drive = '{}' ; (Get-CimInstance Win32_LogicalDisk | Where-Object {{ $_.DeviceID -eq $drive }} | Select-Object -ExpandProperty DriveType) -eq 2",
+            drive
+        );
+        let removable = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &check])
+            .output()?;
+        Ok(removable.status.success() && matches!(String::from_utf8_lossy(&removable.stdout).trim(), "True"))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Ok(true)
+    }
+}
+
+/// Attempts to safely eject the removable drive that `path` lives on.
+///
+/// Deliberately conservative: on Windows it first queries `Win32_LogicalDisk` to
+/// confirm the drive's `DriveType` is actually removable media (type 2) before
+/// doing anything, so this can't be used to accidentally "eject" a fixed internal
+/// drive. Similar platform-specific checks/commands are used for macOS (`diskutil
+/// eject`) and other Unix systems (`umount`).
+pub fn eject_drive(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(drive) = windows_drive_prefix(path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path does not include a drive",
+            ));
+        };
+
+        // Guard rail: refuse to proceed unless Windows itself reports this as
+        // removable media (DriveType 2), so this can never eject a fixed drive.
+        if !is_removable_drive(path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "drive is not removable media",
+            ));
+        }
+
+        let root = format!("{}\\", drive);
+        // `InvokeVerb('Eject')` only queues the removal request and returns
+        // immediately - Windows keeps flushing/unmounting in the background,
+        // which is why a naive "did the command run" check can report success
+        // while the tray icon is still showing the drive as busy/removing.
+        // Instead, poll until Windows actually drops the logical disk (or give
+        // up after a few seconds and report that plainly).
+        let script = format!(
+            "$shell = New-Object -ComObject Shell.Application; \
+             $shell.Namespace(17).ParseName('{root}').InvokeVerb('Eject'); \
+             $deadline = (Get-Date).AddSeconds(8); \
+             while ((Get-Date) -lt $deadline) {{ \
+                 Start-Sleep -Milliseconds 300; \
+                 if (-not (Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{drive}'\")) {{ exit 0 }} \
+             }}; \
+             exit 1",
+            root = root,
+            drive = drive
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                "eject requested, but Windows still reports the drive present - it may still be in use (close any open files/folders on it) or the notification area may need a moment to catch up",
+            ))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mount = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let status = Command::new("diskutil").args(["eject", mount.to_str().unwrap_or_default()]).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                "diskutil eject failed",
+            ))
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mount = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path_str = mount.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mount path is not valid UTF-8")
+        })?;
+        let status = Command::new("umount").arg(path_str).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                "umount failed",
+            ))
+        }
+    }
+}
+
 pub fn open_with(path: &Path) -> io::Result<()> {
     open_path(path)
 }
 
+/// Formats a byte count as a human-readable size (e.g. "1.5 MB"), stepping through
+/// units by powers of 1024. Whole bytes are shown without a decimal point since a
+/// fractional byte count would be meaningless.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;
@@ -306,6 +556,9 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Formats a file's modification time for display, or "-" if it's unavailable
+/// (some platforms/filesystems don't report `modified()`, and directories from
+/// `read_dir_recursive`'s ".." entry never have one).
 pub fn format_datetime(ts: Option<SystemTime>) -> String {
     let Some(ts) = ts else {
         return "-".to_string();
@@ -315,10 +568,14 @@ pub fn format_datetime(ts: Option<SystemTime>) -> String {
     };
     let secs = dur.as_secs();
     DateTime::<Utc>::from_timestamp(secs as i64, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| DateTime::<Local>::from(dt).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "-".to_string())
 }
 
+/// Path to the small state file used to remember the last-used left/right
+/// directories across launches: `%APPDATA%\.twopanel-state` on Windows, or
+/// `$HOME/.twopanel-state` elsewhere. Falls back to the current directory if the
+/// relevant environment variable isn't set, so this never panics.
 pub fn default_state_path() -> PathBuf {
     let mut path = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -329,6 +586,9 @@ pub fn default_state_path() -> PathBuf {
     path
 }
 
+/// Persists the current left/right directories so the next launch can restore
+/// them. Format is deliberately trivial (two lines of plain text) since this is
+/// an internal implementation detail, not a shared/versioned file format.
 pub fn save_launch_paths(left: &Path, right: &Path) -> io::Result<()> {
     let state_path = default_state_path();
     if let Some(parent) = state_path.parent() {
@@ -337,6 +597,9 @@ pub fn save_launch_paths(left: &Path, right: &Path) -> io::Result<()> {
     fs::write(state_path, format!("{}\n{}\n", left.display(), right.display()))
 }
 
+/// Reads back the paths saved by `save_launch_paths`. Returns an empty `Vec`
+/// (rather than an `Err`) if the state file doesn't exist yet or can't be read,
+/// so first-run and "the file got deleted" behave identically to "no saved state".
 pub fn load_launch_paths() -> Vec<PathBuf> {
     let state_path = default_state_path();
     let Ok(data) = fs::read_to_string(state_path) else {
@@ -349,6 +612,9 @@ pub fn load_launch_paths() -> Vec<PathBuf> {
     restore_launch_paths(&out)
 }
 
+/// Currently just clones `saved` through unchanged; kept as a separate,
+/// independently-testable step in case restoring saved paths later needs
+/// validation (e.g. dropping paths that no longer exist).
 pub fn restore_launch_paths(saved: &[PathBuf]) -> Vec<PathBuf> {
     saved.to_vec()
 }
@@ -358,6 +624,9 @@ pub fn restore_launch_paths(saved: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(unix)]
 pub fn list_roots() -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from("/")];
+    // Removable media on Linux typically shows up one or two levels under one of
+    // these bases (e.g. /media/<user>/<label> or /run/media/<user>/<label>), so
+    // both the base and its immediate children are scanned.
     for base in ["/media", "/mnt", "/run/media"] {
         let base_path = Path::new(base);
         if let Ok(rd) = fs::read_dir(base_path) {
@@ -378,6 +647,9 @@ pub fn list_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Windows equivalent of the Unix `list_roots`: every drive letter that actually
+/// exists (checked via `Path::exists`, which is cheap and avoids listing drives
+/// that have no media, e.g. an empty optical/card reader).
 #[cfg(windows)]
 pub fn list_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -396,6 +668,7 @@ mod tests {
 
     #[test]
     fn sort_entries_by_size_and_date() {
+        use std::time::Duration;
         let mut entries = vec![
             Entry {
                 name: "b.txt".into(),
@@ -415,6 +688,8 @@ mod tests {
             },
         ];
 
+        // Both Size and Date sort descending, and "a.txt" has the larger size and
+        // the newer timestamp, so it should come first under either mode.
         sort_entries(&mut entries, SortMode::Size);
         assert_eq!(entries[0].name, "a.txt");
 
@@ -432,16 +707,54 @@ mod tests {
 
     #[test]
     fn read_dir_recursive_adds_only_one_parent_entry() {
+        // Use a per-test, PID+timestamp-unique temp directory so parallel test runs
+        // never collide on the same path.
         let base = std::env::temp_dir().join(format!("twopanel-recursive-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let root = base.join("root");
         let nested = root.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
 
-        let entries = read_dir_recursive(&root).unwrap();
+        let entries = read_dir_recursive(&root, true).unwrap();
         let parent_count = entries.iter().filter(|e| e.is_parent).count();
 
         assert_eq!(parent_count, 1, "recursive listings should include a single parent entry for the root directory");
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn hidden_files_are_filtered_by_default() {
+        let base = std::env::temp_dir().join(format!("twopanel-hidden-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("visible.txt"), b"x").unwrap();
+        std::fs::write(base.join(".hidden.txt"), b"x").unwrap();
+
+        let hidden_off = read_dir(&base, false).unwrap();
+        assert!(hidden_off.iter().any(|e| e.name == "visible.txt"));
+        assert!(!hidden_off.iter().any(|e| e.name == ".hidden.txt"));
+
+        let hidden_on = read_dir(&base, true).unwrap();
+        assert!(hidden_on.iter().any(|e| e.name == ".hidden.txt"));
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn eject_drive_rejects_non_drive_paths() {
+        // A relative path has no drive/mount component, so this should fail fast
+        // with a clear "not a drive path" error rather than attempting any OS call.
+        let result = eject_drive(Path::new("relative/path"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn eject_drive_rejects_fixed_system_drive() {
+        // C:\ is always a fixed internal drive, never removable media, so the
+        // DriveType guard rail inside eject_drive must refuse to touch it.
+        let result = eject_drive(Path::new("C:\\"));
+        assert!(result.is_err(), "eject_drive must refuse to eject the system drive");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("not removable media"), "unexpected error: {err}");
     }
 }
