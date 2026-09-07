@@ -395,6 +395,99 @@ pub fn open_path(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Extension (lowercased) treated as a shell/script file, or `None` for
+/// anything else. Opening one of these runs it (see `run_script`) instead of
+/// handing off to the platform's generic file handler, which for scripts is
+/// often just a text editor rather than an interpreter.
+fn script_kind(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(ext.as_str(), "ps1" | "bat" | "cmd" | "sh" | "bash").then_some(ext)
+}
+
+/// Locates a `bash.exe` to run `.sh`/`.bash` scripts with. Git for Windows
+/// ("Git Bash") doesn't add itself to PATH by default, so `Command::new("bash")`
+/// alone often fails with "program not found" even when it's installed; this
+/// checks the handful of locations Git for Windows and WSL commonly install to
+/// before falling back to plain PATH lookup.
+#[cfg(target_os = "windows")]
+fn find_bash() -> PathBuf {
+    let program_dirs = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .into_iter()
+        .filter_map(|var| std::env::var_os(var))
+        .map(|dir| PathBuf::from(dir).join("Git\\bin\\bash.exe"));
+    let local_app_data = std::env::var_os("LocalAppData")
+        .map(|dir| PathBuf::from(dir).join("Programs\\Git\\bin\\bash.exe"));
+    let system32_wsl = std::env::var_os("SystemRoot")
+        .map(|dir| PathBuf::from(dir).join("System32\\bash.exe"));
+
+    program_dirs
+        .chain(local_app_data)
+        .chain(system32_wsl)
+        .find(|p| p.is_file())
+        // Nothing found at the well-known locations - fall back to plain PATH
+        // lookup, which still works if the user already has bash on PATH.
+        .unwrap_or_else(|| PathBuf::from("bash"))
+}
+
+/// Runs `path` as a shell script with its containing folder as the working
+/// directory, so relative paths inside the script resolve the way the user
+/// browsing there would expect, rather than wherever this app happens to have
+/// been launched from.
+pub fn run_script(path: &Path) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let ext = script_kind(path).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "not a recognized script file")
+    })?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // Run in its own console window (rather than attached to ours, which is
+        // busy running the TUI in an alternate screen) and leave it open
+        // afterward so the user can see the script's output.
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let mut command = match ext.as_str() {
+            "ps1" => {
+                let mut c = Command::new("powershell");
+                c.args(["-NoExit", "-ExecutionPolicy", "Bypass", "-File"]).arg(path);
+                c
+            }
+            "bat" | "cmd" => {
+                let mut c = Command::new("cmd");
+                c.arg("/k").arg(path);
+                c
+            }
+            // Best-effort: Git Bash if found at a well-known install location or
+            // on PATH, otherwise WSL's bash.exe if that's on PATH instead.
+            _ => {
+                let mut c = Command::new(find_bash());
+                c.arg(path);
+                c
+            }
+        };
+        command.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let interpreter = if ext == "ps1" { "pwsh" } else if ext == "bat" || ext == "cmd" { "sh" } else { "sh" };
+        Command::new(interpreter).arg(path).current_dir(dir).spawn()?;
+        Ok(())
+    }
+}
+
+/// Opens `path` the smart way: runs it if it's a recognized shell script
+/// (see `run_script`), otherwise falls back to the platform's default handler
+/// (see `open_path`).
+pub fn open_or_run(path: &Path) -> io::Result<()> {
+    if script_kind(path).is_some() {
+        run_script(path)
+    } else {
+        open_path(path)
+    }
+}
+
 /// Extracts the Windows drive-letter prefix of `path` (e.g. "D:"), or `None` if
 /// `path` isn't a drive-letter path. Shared by `eject_drive` and callers that
 /// need to check whether some other path lives on the same drive.
@@ -756,5 +849,21 @@ mod tests {
         assert!(result.is_err(), "eject_drive must refuse to eject the system drive");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("not removable media"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn script_kind_recognizes_known_script_extensions() {
+        for name in ["run.ps1", "run.bat", "run.CMD", "run.sh", "run.bash"] {
+            assert!(script_kind(Path::new(name)).is_some(), "{name} should be recognized as a script");
+        }
+        for name in ["run.txt", "run.exe", "noext"] {
+            assert!(script_kind(Path::new(name)).is_none(), "{name} should not be recognized as a script");
+        }
+    }
+
+    #[test]
+    fn run_script_rejects_non_script_paths() {
+        let result = run_script(Path::new("notes.txt"));
+        assert!(result.is_err());
     }
 }

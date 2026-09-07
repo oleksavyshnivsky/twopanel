@@ -56,7 +56,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                     if !entry.is_parent {
                         if entry.is_dir {
                             app.active_panel_mut().enter_selected();
-                        } else if let Err(e) = fsops::open_path(&entry.path) {
+                        } else if let Err(e) = fsops::open_or_run(&entry.path) {
                             app.set_message(format!("Could not open file: {}", e));
                         }
                     }
@@ -526,7 +526,8 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
 }
 
 /// Shared behavior for Enter/'l': navigate into a directory, go up via "..",
-/// or launch the OS default handler for a regular file.
+/// or open a regular file - running it if it's a recognized shell script (see
+/// `fsops::run_script`), otherwise via the OS default handler.
 fn enter_or_open(app: &mut App) {
     let panel = app.active_panel().current().cloned();
     if let Some(entry) = panel {
@@ -534,7 +535,7 @@ fn enter_or_open(app: &mut App) {
             app.active_panel_mut().go_up_dir();
         } else if entry.is_dir {
             app.active_panel_mut().enter_selected();
-        } else if let Err(e) = fsops::open_path(&entry.path) {
+        } else if let Err(e) = fsops::open_or_run(&entry.path) {
             app.set_message(format!("Could not open file: {}", e));
         }
     }
