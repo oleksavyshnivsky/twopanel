@@ -572,6 +572,12 @@ impl App {
     /// busy-polling with no wait).
     pub fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
         loop {
+            // Re-assert raw mode every iteration: it's a cheap, idempotent no-op
+            // when already enabled, but guards against external processes we
+            // spawn (opening a script, ejecting a drive, ...) leaving our own
+            // console back in "cooked" line-input mode, which would otherwise
+            // make every Ctrl+<letter> shortcut silently stop working.
+            crossterm::terminal::enable_raw_mode()?;
             // `Terminal::size()` returns a `Rect` whose `x`/`y` are the origin (always 0
             // for the whole-terminal case) - the actual dimensions are `width`/`height`.
             let size = terminal.size()?;
