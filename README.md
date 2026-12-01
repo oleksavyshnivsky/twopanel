@@ -48,6 +48,7 @@ directory used in the previous session.
 |----------------|-------------------------------------------|
 | Tab            | Switch active panel (left/right)          |
 | Ctrl+O         | Open active panel's path in other panel   |
+| Ctrl+D         | Open folder bookmarks                     |
 | ↑ / ↓ or j / k | Move selection                            |
 | Shift+↑ / ↓    | Select a range of items                   |
 | Enter / →      | Open folder or browse a ZIP archive       |
@@ -55,7 +56,7 @@ directory used in the previous session.
 | PageUp/PageDown| Move a page at a time                     |
 | Home / End     | Jump to top / bottom of listing           |
 | F2             | Rename selected item                      |
-| F5             | Copy, or extract from ZIP, to the other panel |
+| F5             | Copy to or extract from the other panel, including ZIPs |
 | F6             | Move selected item to the other panel     |
 | F7             | Create new folder                         |
 | F8 / Delete    | Delete selected item (asks to confirm)    |
@@ -70,6 +71,15 @@ it clears that panel's search and recursive view.
 Letter shortcuts (including Ctrl/letter combinations) follow the physical
 Latin-layout key, so they keep working while a Cyrillic layout is active.
 Text prompts still enter characters from the active keyboard layout.
+
+## Folder bookmarks
+
+Press Ctrl+D to open bookmarks. Press A to save the active panel's folder,
+select a bookmark with the arrow keys and press Enter to open it in that panel,
+or press Delete to remove it. Bookmarks also work for folders inside ZIPs.
+Unavailable folders stay in the list and can be removed or retried later.
+Bookmarks are saved in `.twopanel-bookmarks` beside the normal app state.
+Bookmark paths must be valid Unicode and cannot contain line breaks.
 
 ## Password-protected ZIP archives
 
@@ -104,7 +114,16 @@ to the ZIP. Opened copies, including decrypted files, remain in
 `twopanel-open-*` folders in the system temporary directory after the app exits;
 delete those folders when they are no longer needed.
 
-ZIP panels are read-only.
+With a filesystem panel active and a ZIP open in the other panel, F5 adds
+the selected files or folders to the ZIP's current folder. Existing files
+require confirmation before replacement; their old compressed bytes remain
+recoverable in the ZIP. Existing folders are merged. If the ZIP contains
+encrypted entries, enter their common password to add new files with AES-256
+encryption. Direct copying between two ZIP panels is not supported.
+Symbolic links and folders containing the destination ZIP cannot be added.
+File modification dates outside ZIP's 1980–2107 range are clamped to that range.
+
+Renaming, moving and deleting entries inside ZIP panels are not supported.
 Extraction supports stored and deflated ZIP entries, and does not overwrite
 existing files. Choose another destination or move the existing files first.
 Unsafe archive paths and symbolic links are rejected. Extraction errors may

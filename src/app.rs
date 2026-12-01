@@ -75,6 +75,12 @@ impl Locale {
             (Self::Ukrainian, "eject-drive") => "Від’єднати USB".to_string(),
             (Self::English, "archive") => "Archive selected...".to_string(),
             (Self::Ukrainian, "archive") => "Архівувати вибране...".to_string(),
+            (Self::English, "bookmarks-title") => " Bookmarks (A:add  Del:remove  Enter:go  Esc:close) ".to_string(),
+            (Self::Ukrainian, "bookmarks-title") => " Закладки (A:додати  Del:видалити  Enter:перейти  Esc:закрити) ".to_string(),
+            (Self::English, "bookmarks-empty") => "No bookmarks. Press A to add this folder.".to_string(),
+            (Self::Ukrainian, "bookmarks-empty") => "Немає закладок. Натисніть A, щоб додати цю папку.".to_string(),
+            (Self::English, "bookmark-exists") => "Folder is already bookmarked.".to_string(),
+            (Self::Ukrainian, "bookmark-exists") => "Ця папка вже є в закладках.".to_string(),
             (Self::English, "search-name") => "Search names".to_string(),
             (Self::Ukrainian, "search-name") => "Пошук імен".to_string(),
             (Self::English, "search-content") => "Search content".to_string(),
@@ -603,6 +609,12 @@ pub enum Mode {
         paste_error: Option<String>,
         open_entry: Option<(PathBuf, PathBuf)>,
     },
+    ConfirmArchiveAdd(archive::AddPlan),
+    AddArchivePassword {
+        plan: archive::AddPlan,
+        prompt: TextPrompt,
+        paste_error: Option<String>,
+    },
     /// Name/content search prompt; `kind` selects which `apply_search_filter` branch runs.
     Search {
         kind: SearchKind,
@@ -612,6 +624,12 @@ pub enum Mode {
     Message(String),
     /// Drive/root picker; `usize` is the highlighted row.
     QuickJump(usize),
+    Bookmarks {
+        paths: Vec<PathBuf>,
+        selected: usize,
+        storage: PathBuf,
+        error: Option<String>,
+    },
     /// Right-click / Ctrl+M popup menu; `usize` is the highlighted row.
     ContextMenu(usize),
     /// Read-only text preview of a file (F3).

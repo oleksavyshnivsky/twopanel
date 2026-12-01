@@ -993,6 +993,67 @@ pub fn archive_passwords_path() -> PathBuf {
     path
 }
 
+pub fn bookmarks_path() -> PathBuf {
+    let mut path = default_state_path();
+    path.set_file_name(".twopanel-bookmarks");
+    path
+}
+
+pub fn load_bookmarks(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let data = match fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut bookmarks = Vec::new();
+    for line in data.lines() {
+        let path = PathBuf::from(line);
+        if line.contains(['\0', '\r']) || !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid bookmark path",
+            ));
+        }
+        bookmarks.push(path);
+    }
+    Ok(bookmarks)
+}
+
+pub fn save_bookmarks(path: &Path, bookmarks: &[PathBuf]) -> io::Result<()> {
+    use std::io::Write;
+    let mut data = String::new();
+    for bookmark in bookmarks {
+        let text = bookmark.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Bookmark path is not valid Unicode",
+            )
+        })?;
+        if !bookmark.is_absolute() || text.contains(['\n', '\r', '\0']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid bookmark path",
+            ));
+        }
+        data.push_str(text);
+        data.push('\n');
+    }
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Bookmark file has no parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".twopanel-bookmarks-")
+        .tempfile_in(parent)?;
+    temp.write_all(data.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// Loads saved custom passwords. The values are intentionally kept local and
 /// are never mixed into the normal launch-path state file.
 pub fn load_archive_passwords() -> Vec<String> {
@@ -1171,6 +1232,31 @@ pub fn list_roots() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bookmark_storage_round_trips_and_rejects_invalid_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("bookmarks");
+        let paths = vec![temp.path().join(" trailing "), temp.path().join("second")];
+        assert!(load_bookmarks(&file).unwrap().is_empty());
+        save_bookmarks(&file, &paths).unwrap();
+        assert_eq!(load_bookmarks(&file).unwrap(), paths);
+        save_bookmarks(&file, &paths[..1]).unwrap();
+        assert_eq!(load_bookmarks(&file).unwrap(), paths[..1]);
+
+        assert!(save_bookmarks(&file, &[temp.path().join("bad\npath")]).is_err());
+        assert_eq!(load_bookmarks(&file).unwrap(), paths[..1]);
+        fs::write(&file, b"relative-path\n").unwrap();
+        assert_eq!(
+            load_bookmarks(&file).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&file, b"\xff").unwrap();
+        assert_eq!(
+            load_bookmarks(&file).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn sort_entries_by_size_and_date() {

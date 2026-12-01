@@ -122,6 +122,7 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             | Mode::Search { .. }
             | Mode::EditArchivePassword { .. }
             | Mode::ExtractPassword { .. }
+            | Mode::AddArchivePassword { .. }
     );
     let code = if accepts_text {
         code
@@ -156,6 +157,7 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         Mode::Search { .. } => handle_search_prompt(app, code),
         Mode::ConfirmDelete => handle_confirm_delete(app, code),
         Mode::QuickJump(_) => handle_quickjump(app, code),
+        Mode::Bookmarks { .. } => handle_bookmarks(app, code),
         Mode::ContextMenu(_) => handle_context_menu(app, code),
         Mode::Preview(_) => handle_preview(app, code),
         Mode::ConfirmOverwrite { .. } => handle_overwrite_confirm(app, code),
@@ -163,6 +165,8 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         Mode::ArchivePassword { .. } => handle_archive_password(app, code),
         Mode::EditArchivePassword { .. } => handle_archive_password_edit(app, code, mods),
         Mode::ExtractPassword { .. } => handle_extract_password(app, code, mods),
+        Mode::ConfirmArchiveAdd(_) => handle_archive_add_confirm(app, code),
+        Mode::AddArchivePassword { .. } => handle_archive_add_password(app, code, mods),
         Mode::Message(_) => {}
         Mode::Help => handle_help(app, code),
     }
@@ -189,6 +193,7 @@ fn normalize_shortcut_code(code: KeyCode) -> KeyCode {
         'f' | 'F' | 'а' | 'А' => 'f',
         'm' | 'M' | 'ь' | 'Ь' => 'm',
         'b' | 'B' | 'и' | 'И' => 'b',
+        'd' | 'D' | 'в' | 'В' => 'd',
         'o' | 'O' | 'щ' | 'Щ' => 'o',
         other => other,
     };
@@ -425,6 +430,181 @@ fn handle_quickjump(app: &mut App, code: KeyCode) {
     }
 }
 
+fn validate_bookmark(path: &std::path::Path) -> std::io::Result<()> {
+    let metadata = std::fs::metadata(path);
+    if let Ok(metadata) = &metadata {
+        if metadata.is_dir() {
+            std::fs::read_dir(path)?;
+            return Ok(());
+        }
+    }
+    for ancestor in path.ancestors() {
+        if archive::is_zip(ancestor) && ancestor.is_file() {
+            let directory = path.strip_prefix(ancestor).map_err(std::io::Error::other)?;
+            if directory.as_os_str().is_empty() {
+                archive::list(ancestor, directory, true)?;
+                return Ok(());
+            }
+            let parent = directory.parent().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid ZIP folder")
+            })?;
+            if archive::list(ancestor, parent, true)?
+                .iter()
+                .any(|entry| !entry.is_parent && entry.is_dir && entry.path == path)
+            {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ZIP folder no longer exists",
+            ));
+        }
+    }
+    match metadata {
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "Not a folder",
+        )),
+    }
+}
+
+fn open_bookmarks(app: &mut App, storage: std::path::PathBuf) {
+    match fsops::load_bookmarks(&storage) {
+        Ok(paths) => {
+            app.mode = Mode::Bookmarks {
+                paths,
+                selected: 0,
+                storage,
+                error: None,
+            }
+        }
+        Err(error) => app.set_message(format!("Could not load bookmarks: {}", error)),
+    }
+}
+
+fn handle_bookmarks(app: &mut App, code: KeyCode) {
+    let Mode::Bookmarks {
+        paths,
+        selected,
+        storage,
+        ..
+    } = &app.mode
+    else {
+        return;
+    };
+    let (mut paths, selected, storage) = (paths.clone(), *selected, storage.clone());
+    match code {
+        KeyCode::Esc => app.mode = Mode::Normal,
+        KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+            let next = match code {
+                KeyCode::Up => selected.saturating_sub(1),
+                KeyCode::Down => (selected + 1).min(paths.len().saturating_sub(1)),
+                KeyCode::Home => 0,
+                KeyCode::End => paths.len().saturating_sub(1),
+                _ => unreachable!(),
+            };
+            app.mode = Mode::Bookmarks {
+                paths,
+                selected: next,
+                storage,
+                error: None,
+            };
+        }
+        KeyCode::Char('a') => {
+            let result = std::path::absolute(&app.active_panel().cwd).and_then(|path| {
+                validate_bookmark(&path)?;
+                Ok(path)
+            });
+            let path = match result {
+                Ok(path) => path,
+                Err(error) => {
+                    if let Mode::Bookmarks { error: message, .. } = &mut app.mode {
+                        *message = Some(format!("Could not bookmark folder: {}", error));
+                    }
+                    return;
+                }
+            };
+            if paths.contains(&path) {
+                if let Mode::Bookmarks { error, .. } = &mut app.mode {
+                    *error = Some(app.locale.tr("bookmark-exists"));
+                }
+                return;
+            }
+            paths.push(path);
+            match fsops::save_bookmarks(&storage, &paths) {
+                Ok(()) => {
+                    app.mode = Mode::Bookmarks {
+                        selected: paths.len() - 1,
+                        paths,
+                        storage,
+                        error: None,
+                    }
+                }
+                Err(error) => {
+                    if let Mode::Bookmarks { error: message, .. } = &mut app.mode {
+                        *message = Some(format!("Could not save bookmarks: {}", error));
+                    }
+                }
+            }
+        }
+        KeyCode::Delete if selected < paths.len() => {
+            paths.remove(selected);
+            match fsops::save_bookmarks(&storage, &paths) {
+                Ok(()) => {
+                    app.mode = Mode::Bookmarks {
+                        selected: selected.min(paths.len().saturating_sub(1)),
+                        paths,
+                        storage,
+                        error: None,
+                    }
+                }
+                Err(error) => {
+                    if let Mode::Bookmarks { error: message, .. } = &mut app.mode {
+                        *message = Some(format!("Could not save bookmarks: {}", error));
+                    }
+                }
+            }
+        }
+        KeyCode::Enter => {
+            let Some(path) = paths.get(selected) else {
+                return;
+            };
+            let result = validate_bookmark(path).and_then(|()| {
+                let active = app.active_panel();
+                let mut panel = app::Panel::new(path.clone());
+                panel.show_hidden = active.show_hidden;
+                panel.sort_mode = active.sort_mode;
+                panel.search_kind = active.search_kind;
+                panel.refresh();
+                if let Some(error) = &panel.error {
+                    return Err(std::io::Error::other(error.clone()));
+                }
+                if panel.cwd != *path {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "Folder is no longer available",
+                    ));
+                }
+                Ok(panel)
+            });
+            match result {
+                Ok(panel) => {
+                    *app.active_panel_mut() = panel;
+                    app.mode = Mode::Normal;
+                    app.sync_tab_pair();
+                }
+                Err(error) => {
+                    if let Mode::Bookmarks { error: message, .. } = &mut app.mode {
+                        *message = Some(format!("Could not open bookmark: {}", error));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Checks if two paths are on the same disc. On Windows, compares drive letters;
 /// on Unix-like systems, always returns true (single filesystem is the common case).
 #[cfg(target_os = "windows")]
@@ -458,7 +638,7 @@ fn handle_context_menu(app: &mut App, code: KeyCode) {
         KeyCode::Enter => {
             app.mode = Mode::Normal;
             if app.active_panel().archive.is_some() && matches!(sel, 0 | 1 | 2 | 7) {
-                app.set_message("ZIP panels are read-only. Use F5 to extract.");
+                app.set_message("ZIP entries cannot be modified here. Use F5 to extract.");
                 return;
             }
             match sel {
@@ -799,6 +979,11 @@ fn apply_password_paste(app: &mut App, result: Result<String, String>) {
             paste_error,
             ..
         } => (prompt, paste_error),
+        Mode::AddArchivePassword {
+            prompt,
+            paste_error,
+            ..
+        } => (prompt, paste_error),
         _ => return,
     };
     match result {
@@ -905,7 +1090,7 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         ) || matches!(code, KeyCode::Char('b') if mods.contains(KeyModifiers::CONTROL))
             || matches!(code, KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)))
     {
-        app.set_message("ZIP panels are read-only. Use F5 to extract.");
+        app.set_message("ZIP entries cannot be modified here. Use F5 to extract.");
         return;
     }
     match code {
@@ -997,6 +1182,11 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             app.mode = Mode::ContextMenu(0);
         }
         KeyCode::Char('a') if mods.contains(KeyModifiers::CONTROL) => start_archive(app),
+        KeyCode::Char('d')
+            if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) =>
+        {
+            open_bookmarks(app, fsops::bookmarks_path());
+        }
         KeyCode::Char('o')
             if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) =>
         {
@@ -1067,7 +1257,11 @@ fn enter_or_open(app: &mut App) {
 /// the few that do.
 fn do_copy(app: &mut App) {
     if app.inactive_panel().archive.is_some() {
-        app.set_message("Cannot copy into a ZIP panel.");
+        if app.active_panel().archive.is_some() {
+            app.set_message("Copying directly between ZIP archives is not supported.");
+        } else {
+            start_add_to_archive(app);
+        }
         return;
     }
     if app.active_panel().archive.is_some() {
@@ -1111,6 +1305,100 @@ fn do_copy(app: &mut App) {
     } else {
         app.active_panel_mut().clear_selection();
         app.refresh_both();
+    }
+}
+
+fn start_add_to_archive(app: &mut App) {
+    let sources: Vec<_> = app
+        .active_panel()
+        .selected_entries()
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+    let destination = app.inactive_panel();
+    let Some(archive_path) = destination.archive.as_ref() else {
+        return;
+    };
+    let directory = match destination.cwd.strip_prefix(archive_path) {
+        Ok(directory) => directory,
+        Err(e) => {
+            app.set_message(format!("Could not find ZIP destination: {}", e));
+            return;
+        }
+    };
+    match archive::prepare_add(archive_path, directory, &sources) {
+        Ok(plan) if !plan.conflicts.is_empty() => app.mode = Mode::ConfirmArchiveAdd(plan),
+        Ok(plan) => continue_archive_add(app, plan),
+        Err(e) => app.set_message(format!("Could not add to ZIP: {}", e)),
+    }
+}
+
+fn continue_archive_add(app: &mut App, plan: archive::AddPlan) {
+    if plan.encrypted {
+        app.mode = Mode::AddArchivePassword {
+            plan,
+            prompt: app::TextPrompt::new(),
+            paste_error: None,
+        };
+    } else {
+        finish_archive_add(app, &plan, None);
+    }
+}
+
+fn finish_archive_add(app: &mut App, plan: &archive::AddPlan, password: Option<&str>) {
+    app.mode = Mode::Normal;
+    match archive::add(plan, password) {
+        Ok(()) => {
+            app.active_panel_mut().clear_selection();
+            app.refresh_both();
+        }
+        Err(e) => app.set_message(format!("Could not add to ZIP: {}", e)),
+    }
+}
+
+fn handle_archive_add_confirm(app: &mut App, code: KeyCode) {
+    if code == KeyCode::Char('y') {
+        if let Mode::ConfirmArchiveAdd(plan) = &app.mode {
+            let plan = plan.clone();
+            continue_archive_add(app, plan);
+        }
+    } else {
+        app.mode = Mode::Normal;
+    }
+}
+
+fn handle_archive_add_password(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    #[cfg(windows)]
+    if is_password_paste_shortcut(code, mods) {
+        apply_password_paste(app, read_windows_clipboard());
+        return;
+    }
+    match code {
+        KeyCode::Esc => app.mode = Mode::Normal,
+        KeyCode::Enter => {
+            if let Mode::AddArchivePassword { plan, prompt, .. } = &app.mode {
+                let plan = plan.clone();
+                let password = prompt.text.clone();
+                finish_archive_add(app, &plan, Some(&password));
+            }
+        }
+        _ if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) => {}
+        _ => {
+            if let Mode::AddArchivePassword { prompt, .. } = &mut app.mode {
+                match code {
+                    KeyCode::Backspace => prompt.delete_back(),
+                    KeyCode::Left => prompt.move_left(),
+                    KeyCode::Right => prompt.move_right(),
+                    KeyCode::Home => prompt.cursor = 0,
+                    KeyCode::End => prompt.cursor = prompt.text.chars().count(),
+                    KeyCode::Char(c) if !c.is_control() => prompt.insert_char(c),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -1317,6 +1605,137 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn bookmarks_add_select_remove_and_reload_for_both_panels() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("left");
+        let right = temp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let storage = temp.path().join("bookmarks");
+        let mut app = App::new(left.clone(), right.clone());
+
+        open_bookmarks(&mut app, storage.clone());
+        handle_key(&mut app, KeyCode::Char('ф'), KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::empty());
+        assert!(
+            matches!(&app.mode, Mode::Bookmarks { paths, error: Some(_), .. } if paths == &vec![left.clone()])
+        );
+        assert_eq!(fsops::load_bookmarks(&storage).unwrap(), vec![left.clone()]);
+        handle_key(&mut app, KeyCode::Esc, KeyModifiers::empty());
+
+        app.swap_active();
+        app.right.recursive = true;
+        app.right.search_query = Some("old filter".into());
+        open_bookmarks(&mut app, storage.clone());
+        handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::empty());
+        assert_eq!(
+            fsops::load_bookmarks(&storage).unwrap(),
+            vec![left.clone(), right.clone()]
+        );
+        handle_key(&mut app, KeyCode::Home, KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.active, app::Side::Right);
+        assert_eq!(app.right.cwd, left);
+        assert_eq!(app.left.cwd, left);
+        assert!(!app.right.recursive);
+        assert!(app.right.search_query.is_none());
+        assert_eq!(app.tabs[app.tab_index].1, left);
+
+        app.swap_active();
+        open_bookmarks(&mut app, storage.clone());
+        handle_key(&mut app, KeyCode::End, KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(app.left.cwd, right);
+        assert_eq!(app.tabs[app.tab_index].0, right);
+        open_bookmarks(&mut app, storage.clone());
+        handle_key(&mut app, KeyCode::Delete, KeyModifiers::empty());
+        assert_eq!(fsops::load_bookmarks(&storage).unwrap(), vec![right]);
+    }
+
+    #[test]
+    fn bookmark_failures_preserve_picker_and_panel_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let storage = temp.path().join("bookmarks");
+        fsops::save_bookmarks(&storage, std::slice::from_ref(&folder)).unwrap();
+        let mut app = App::new(temp.path().to_path_buf(), temp.path().to_path_buf());
+        open_bookmarks(&mut app, storage.clone());
+        std::fs::remove_dir(&folder).unwrap();
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(app.left.cwd, temp.path());
+        assert!(
+            matches!(&app.mode, Mode::Bookmarks { paths, error: Some(_), .. } if paths == &vec![folder.clone()])
+        );
+        assert_eq!(
+            fsops::load_bookmarks(&storage).unwrap(),
+            vec![folder.clone()]
+        );
+
+        let invalid_storage = temp.path().join("not-a-directory").join("bookmarks");
+        std::fs::write(invalid_storage.parent().unwrap(), b"file").unwrap();
+        app.mode = Mode::Bookmarks {
+            paths: vec![folder.clone()],
+            selected: 0,
+            storage: invalid_storage,
+            error: None,
+        };
+        handle_key(&mut app, KeyCode::Delete, KeyModifiers::empty());
+        assert!(
+            matches!(&app.mode, Mode::Bookmarks { paths, error: Some(_), .. } if paths == &vec![folder])
+        );
+        handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::empty());
+        assert!(
+            matches!(&app.mode, Mode::Bookmarks { paths, error: Some(_), .. } if paths.len() == 1)
+        );
+    }
+
+    #[test]
+    fn bookmarks_open_zip_folders_and_reject_missing_ones() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("test.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file(".hidden/file.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"data").unwrap();
+        zip.finish().unwrap();
+        let storage = temp.path().join("bookmarks");
+        let folder = zip_path.join(".hidden");
+        let mut app = App::new(temp.path().to_path_buf(), temp.path().to_path_buf());
+        app.left.open_archive(zip_path.clone()).unwrap();
+        app.left.set_dir(folder.clone());
+        open_bookmarks(&mut app, storage.clone());
+        handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::empty());
+        assert_eq!(
+            fsops::load_bookmarks(&storage).unwrap(),
+            vec![folder.clone()]
+        );
+        handle_key(&mut app, KeyCode::Esc, KeyModifiers::empty());
+        app.left.set_dir(temp.path().to_path_buf());
+        open_bookmarks(&mut app, storage.clone());
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(app.left.cwd, folder);
+        assert_eq!(app.left.archive, Some(zip_path.clone()));
+        assert!(app
+            .left
+            .entries
+            .iter()
+            .any(|entry| entry.name == "file.txt"));
+
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file("other.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+        app.left.set_dir(temp.path().to_path_buf());
+        open_bookmarks(&mut app, storage);
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert!(matches!(&app.mode, Mode::Bookmarks { error: Some(_), .. }));
+        assert_eq!(app.left.cwd, temp.path());
+    }
+
+    #[test]
     fn text_prompt_cursor_moves_and_inserts() {
         let mut prompt = TextPrompt::new();
         prompt.insert_char('a');
@@ -1370,6 +1789,10 @@ mod tests {
         assert_eq!(
             normalize_shortcut_code(KeyCode::Char('Н')),
             KeyCode::Char('y')
+        );
+        assert_eq!(
+            normalize_shortcut_code(KeyCode::Char('в')),
+            KeyCode::Char('d')
         );
     }
 
@@ -1702,6 +2125,99 @@ mod tests {
             "b.txt"
         );
         assert!(!destination.join("c.txt").exists());
+    }
+
+    #[test]
+    fn f5_into_zip_confirms_replacement_and_preserves_selection_on_cancel() {
+        use std::io::{Read, Write};
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let item = source.join("file.txt");
+        std::fs::write(&item, "new").unwrap();
+        let zip_path = temp.path().join("test.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file(
+            "file.txt",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(b"old-zip-content-12345").unwrap();
+        zip.finish().unwrap();
+        let original = std::fs::read(&zip_path).unwrap();
+
+        let mut app = App::new(source, temp.path().to_path_buf());
+        app.right.open_archive(zip_path.clone()).unwrap();
+        app.left.select_path(&item);
+        app.left.selected_paths.insert(item.clone());
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::ConfirmArchiveAdd(_)));
+        handle_key(&mut app, KeyCode::Esc, KeyModifiers::empty());
+        assert_eq!(std::fs::read(&zip_path).unwrap(), original);
+        assert!(app.left.selected_paths.contains(&item));
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::Char('y'), KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.left.selected_paths.is_empty());
+        assert!(app
+            .right
+            .entries
+            .iter()
+            .any(|entry| entry.name == "file.txt"));
+        assert!(std::fs::read(&zip_path)
+            .unwrap()
+            .windows(b"old-zip-content-12345".len())
+            .any(|bytes| bytes == b"old-zip-content-12345"));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path).unwrap()).unwrap();
+        let mut data = String::new();
+        zip.by_name("file.txt")
+            .unwrap()
+            .read_to_string(&mut data)
+            .unwrap();
+        assert_eq!(data, "new");
+    }
+
+    #[test]
+    fn f5_into_encrypted_zip_requests_and_checks_password() {
+        use std::io::{Read, Write};
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let item = source.join("new.txt");
+        std::fs::write(&item, "new").unwrap();
+        let zip_path = temp.path().join("test.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file(
+            "existing.txt",
+            zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, "secret"),
+        )
+        .unwrap();
+        zip.write_all(b"existing").unwrap();
+        zip.finish().unwrap();
+        let original = std::fs::read(&zip_path).unwrap();
+        let mut app = App::new(source, temp.path().to_path_buf());
+        app.right.open_archive(zip_path.clone()).unwrap();
+        app.left.select_path(&item);
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::AddArchivePassword { .. }));
+        apply_password_paste(&mut app, Ok("wrong".to_string()));
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::Message(_)));
+        assert_eq!(std::fs::read(&zip_path).unwrap(), original);
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::empty());
+        apply_password_paste(&mut app, Ok("secret".to_string()));
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::Normal));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path).unwrap()).unwrap();
+        let mut data = String::new();
+        zip.by_name_decrypt("new.txt", b"secret")
+            .unwrap()
+            .read_to_string(&mut data)
+            .unwrap();
+        assert_eq!(data, "new");
     }
 
     #[test]

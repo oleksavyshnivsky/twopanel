@@ -52,6 +52,12 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::ConfirmDelete => draw_confirm(f, app),
         Mode::Message(msg) => draw_message(f, msg),
         Mode::QuickJump(sel) => draw_quickjump(f, app, *sel),
+        Mode::Bookmarks {
+            paths,
+            selected,
+            error,
+            ..
+        } => draw_bookmarks(f, app, paths, *selected, error.as_deref()),
         Mode::ContextMenu(sel) => draw_context_menu(f, app, *sel),
         Mode::Preview(path) => draw_preview(f, path),
         Mode::ConfirmOverwrite { op, .. } => draw_overwrite_confirm(f, app, *op),
@@ -69,6 +75,12 @@ pub fn draw(f: &mut Frame, app: &App) {
             paste_error,
             ..
         } => draw_masked_prompt(f, "ZIP password", prompt, paste_error.as_deref()),
+        Mode::ConfirmArchiveAdd(plan) => draw_archive_add_confirm(f, plan),
+        Mode::AddArchivePassword {
+            prompt,
+            paste_error,
+            ..
+        } => draw_masked_prompt(f, "Existing ZIP password", prompt, paste_error.as_deref()),
         Mode::Help => draw_help(f),
         Mode::Normal => {}
     }
@@ -474,6 +486,30 @@ fn draw_overwrite_confirm(f: &mut Frame, app: &App, op: crate::app::TransferOp) 
     f.render_widget(p, area);
 }
 
+fn draw_archive_add_confirm(f: &mut Frame, plan: &crate::archive::AddPlan) {
+    let area = centered_rect(75, 50, f.size());
+    f.render_widget(Clear, area);
+    let names = plan
+        .conflicts
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!(
+        "Replace {} existing ZIP file(s)?\nOld compressed data remains recoverable in the ZIP.\n(y/Н = yes, n/Esc = cancel)\n\n{}",
+        plan.conflicts.len(), names
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Replace ZIP entries? ")
+        .border_style(Style::default().fg(Color::Yellow));
+    f.render_widget(
+        Paragraph::new(text).block(block).wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 /// Draws the "new USB drive detected, switch right panel to it?" confirmation popup.
 fn draw_usb_confirm(f: &mut Frame, drive: &std::path::Path) {
     let area = centered_rect(55, 20, f.size());
@@ -515,6 +551,78 @@ fn draw_quickjump(f: &mut Frame, app: &App, sel: usize) {
         .title(" Jump to drive / mount (Enter=go, Esc=cancel) ");
     let list = List::new(items).block(block);
     f.render_widget(list, area);
+}
+
+fn draw_bookmarks(
+    f: &mut Frame,
+    app: &App,
+    paths: &[std::path::PathBuf],
+    selected: usize,
+    error: Option<&str>,
+) {
+    let area = centered_rect(80, 70, f.size());
+    f.render_widget(Clear, area);
+    let height = area.height.saturating_sub(2) as usize;
+    let capacity = height.saturating_sub(usize::from(error.is_some()));
+    let start = (selected + 1).saturating_sub(capacity.max(1));
+    let mut items = Vec::new();
+    if let Some(error) = error {
+        items.push(ListItem::new(Line::from(Span::styled(
+            error,
+            Style::default().fg(Color::Red),
+        ))));
+    }
+    if paths.is_empty() {
+        items.push(ListItem::new(app.locale.tr("bookmarks-empty")));
+    } else {
+        items.extend(
+            paths
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(capacity)
+                .map(|(index, path)| {
+                    let style = if index == selected {
+                        Style::default().bg(Color::Cyan).fg(Color::Black)
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(Line::from(Span::styled(path.display().to_string(), style)))
+                }),
+        );
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(app.locale.tr("bookmarks-title"));
+    f.render_widget(List::new(items).block(block), area);
+}
+
+#[cfg(test)]
+mod bookmark_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::path::PathBuf;
+
+    #[test]
+    fn picker_scrolls_to_the_selected_bookmark() {
+        let app = App::new(PathBuf::from("."), PathBuf::from("."));
+        let paths: Vec<_> = (0..20)
+            .map(|i| PathBuf::from(format!("folder-{i:02}")))
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|frame| draw_bookmarks(frame, &app, &paths, 19, None))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("folder-19"));
+        assert!(!screen.contains("folder-00"));
+    }
 }
 
 /// Draws the Ctrl+M / right-click context menu. Item order here must stay in
@@ -654,13 +762,14 @@ Navigation
   PageUp/Down    scroll a page      Tab           switch panel
   Enter/l        open / enter dir   Backspace/h/\u{2190} go up a directory
   Ctrl+PgUp/Dn   previous/next tab  Ctrl+T        new tab pair
+  Ctrl+D         folder bookmarks
 
 Files
   Space          mark / unmark      Ctrl+\u{2191}/\u{2193}      mark / unmark + move
   Shift+\u{2191}/\u{2193}      select range        Ctrl+O        same path in other panel
   Ctrl+B         toggle recursive view
   F2             rename             F3            quick preview
-  F4             cycle sort column  F5            copy to other panel
+  F4             cycle sort column  F5            copy / ZIP add / extract
   F6             move to other panel F7           new folder
   F8/Delete      delete             F9            jump to drive/mount
   Ctrl+F         search by name     Ctrl+Shift+F  search by content

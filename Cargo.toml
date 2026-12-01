@@ -22,3 +22,4 @@ zip = { version = "2.4", default-features = false, features = ["deflate", "aes-c
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["errhandlingapi", "sddl", "securitybaseapi", "winbase", "winnt", "winuser"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
