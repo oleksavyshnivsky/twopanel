@@ -34,29 +34,82 @@ use `cargo install cross`):
 ./target/release/twopanel
 ```
 
-Both panels start in the current directory. Use `F9` to jump straight
-to a connected drive or mounted volume (this is what makes it handy
+Use `F9` to jump straight to a connected drive or mounted volume (this is what makes it handy
 for flash drives — it lists Windows drive letters, or on Linux/macOS,
 common mount points like `/media`, `/mnt`, `/run/media`, and their
-subfolders where USB sticks usually get auto-mounted).
+subfolders where USB sticks usually get auto-mounted). On launch, the
+left panel opens the Documents folder. The right panel opens the first
+connected removable drive when available; otherwise it restores the
+directory used in the previous session.
 
 ## Keys
 
 | Key            | Action                                   |
 |----------------|-------------------------------------------|
 | Tab            | Switch active panel (left/right)          |
+| Ctrl+O         | Open active panel's path in other panel   |
 | ↑ / ↓ or j / k | Move selection                            |
-| Enter / →      | Open folder                               |
+| Shift+↑ / ↓    | Select a range of items                   |
+| Enter / →      | Open folder or browse a ZIP archive       |
 | Backspace / ←  | Go up one folder                          |
 | PageUp/PageDown| Move a page at a time                     |
 | Home / End     | Jump to top / bottom of listing           |
 | F2             | Rename selected item                      |
-| F5             | Copy selected item to the other panel     |
+| F5             | Copy, or extract from ZIP, to the other panel |
 | F6             | Move selected item to the other panel     |
 | F7             | Create new folder                         |
 | F8 / Delete    | Delete selected item (asks to confirm)    |
 | F9             | Jump to a drive / mounted volume          |
 | F10 / q / Esc  | Quit                                      |
+
+Shift+↑/↓ extends or shrinks the marked range from the current item, while
+preserving items marked beforehand. Space and Ctrl+↑/↓ still toggle marks.
+Ctrl+O also works inside ZIP archives; when it changes the other panel's path,
+it clears that panel's search and recursive view.
+
+Letter shortcuts (including Ctrl/letter combinations) follow the physical
+Latin-layout key, so they keep working while a Cyrillic layout is active.
+Text prompts still enter characters from the active keyboard layout.
+
+## Password-protected ZIP archives
+
+Mark files with Space or Ctrl+Up/Down, then press Ctrl+A (or choose
+`Archive selected...` from Ctrl+M). If nothing is marked, the current item is
+archived. The ZIP is created in the other panel. The app locates 7-Zip on PATH or in its standard installation
+directory, including 7-Zip bundled with PeaZip.
+
+The password picker always includes today's date in `YYYYMMDD` and `DDMM`
+formats. Press A to add a saved preset, E to edit one, Delete to remove one, or Enter to create
+an AES-256 encrypted `.zip` with a collision-safe numeric filename. Saved
+passwords are stored in `.twopanel-archive-passwords` beside the normal app
+state. ZIP file names remain visible even when content is encrypted; protect
+access to that user profile because password values are stored as
+plain text.
+
+On Windows, use Ctrl+V or Shift+Insert in the password editor to paste text
+from the clipboard without administrator privileges. Pasted passwords must be
+single-line and contain no control characters.
+
+## Browsing ZIP archives
+
+Press Enter on a `.zip` file to browse it in the current panel. Enter opens
+folders, and Backspace returns to the parent folder or leaves the archive.
+Mark entries with Space or Ctrl+Up/Down, then press F5 to extract the marked
+entries (or the highlighted entry) into the other panel's directory. A password
+is requested when selected files are encrypted, including AES-encrypted ZIPs.
+
+Press Enter on a file to open a temporary extracted copy in its usual application
+(a password is requested when needed). Changes to that copy are not written back
+to the ZIP. Opened copies, including decrypted files, remain in
+`twopanel-open-*` folders in the system temporary directory after the app exits;
+delete those folders when they are no longer needed.
+
+ZIP panels are read-only.
+Extraction supports stored and deflated ZIP entries, and does not overwrite
+existing files. Choose another destination or move the existing files first.
+Unsafe archive paths and symbolic links are rejected. Extraction errors may
+leave files already extracted in the destination. On Windows, Ctrl+V or
+Shift+Insert pastes a single-line password into the extraction prompt.
 
 ## Notes
 
@@ -67,7 +120,5 @@ subfolders where USB sticks usually get auto-mounted).
 - All operations act on the item currently selected in the *active*
   panel, copying/moving it into the directory currently shown in the
   *other* panel — the classic two-panel workflow.
-- This is a deliberately basic tool: no tabs, no search, no archive
-  handling, no built-in viewer. It's meant to be a lightweight,
-  dependency-free way to shuffle files on and off a flash drive from
-  any machine.
+- ZIP browsing and extraction are built in; creating encrypted archives still
+  requires 7-Zip as described above.

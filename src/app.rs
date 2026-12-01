@@ -8,6 +8,7 @@
 //! Nothing here talks to crossterm/ratatui directly except `App::run`, which is the
 //! event loop glueing input (`events` module) to rendering (`ui` module).
 
+use crate::archive;
 use crate::events;
 use crate::fsops::{self, Entry, SortMode};
 use crate::ui;
@@ -72,6 +73,8 @@ impl Locale {
             (Self::Ukrainian, "toggle-hidden") => "Приховані файли".to_string(),
             (Self::English, "eject-drive") => "Eject USB".to_string(),
             (Self::Ukrainian, "eject-drive") => "Від’єднати USB".to_string(),
+            (Self::English, "archive") => "Archive selected...".to_string(),
+            (Self::Ukrainian, "archive") => "Архівувати вибране...".to_string(),
             (Self::English, "search-name") => "Search names".to_string(),
             (Self::Ukrainian, "search-name") => "Пошук імен".to_string(),
             (Self::English, "search-content") => "Search content".to_string(),
@@ -86,8 +89,8 @@ impl Locale {
             (Self::Ukrainian, "rename-title") => "Перейменувати на:".to_string(),
             (Self::English, "createfile-title") => "New file name:".to_string(),
             (Self::Ukrainian, "createfile-title") => "Назва нового файлу:".to_string(),
-            (Self::English, "hints") => "Tab:switch  \u{2191}\u{2193}:move  Enter:open  Ctrl+M:menu  Ctrl+F:search  Ctrl+H:hidden  Ctrl+E:eject  Ctrl+L:lang  F1:help  F10/q:quit".to_string(),
-            (Self::Ukrainian, "hints") => "Tab:перемкнути  \u{2191}\u{2193}:рух  Enter:відкрити  Ctrl+M:меню  Ctrl+F:пошук  Ctrl+H:приховані  Ctrl+E:від’єднати  Ctrl+L:мова  F1:довідка  F10/q:вихід".to_string(),
+            (Self::English, "hints") => "Tab:switch  \u{2191}\u{2193}:move  Enter:open  Ctrl+A:archive  Ctrl+M:menu  Ctrl+F:search  Ctrl+L:lang  F1:help  F10/q:quit".to_string(),
+            (Self::Ukrainian, "hints") => "Tab:перемкнути  \u{2191}\u{2193}:рух  Enter:відкрити  Ctrl+A:архів  Ctrl+M:меню  Ctrl+F:пошук  Ctrl+L:мова  F1:довідка  F10/q:вихід".to_string(),
             _ => key.to_string(),
         }
     }
@@ -115,6 +118,8 @@ pub enum SearchKind {
 pub struct Panel {
     /// Directory currently being displayed.
     pub cwd: PathBuf,
+    /// Archive file containing the virtual directory in `cwd`, if any.
+    pub archive: Option<PathBuf>,
     /// Entries for `cwd`, after hidden-file filtering, search filtering, and sorting.
     pub entries: Vec<Entry>,
     /// Index into `entries` of the highlighted row.
@@ -133,6 +138,12 @@ pub struct Panel {
     pub search_kind: SearchKind,
     /// Multi-selected files/folders (for bulk copy/move), keyed by absolute path.
     pub selected_paths: HashSet<PathBuf>,
+    selection_range: Option<SelectionRange>,
+}
+
+struct SelectionRange {
+    anchor: usize,
+    previous_marks: HashSet<PathBuf>,
 }
 
 impl Panel {
@@ -143,8 +154,13 @@ impl Panel {
     /// `recursive`/`show_hidden`/`search_query`) to populate `entries`. Keeping side
     /// effects out of the constructor makes `new()` a plain, cheap value builder.
     pub fn new(start: PathBuf) -> Self {
+        let archive = start
+            .ancestors()
+            .find(|path| archive::is_zip(path) && path.is_file())
+            .map(Path::to_path_buf);
         Panel {
             cwd: start,
+            archive,
             entries: Vec::new(),
             selected: 0,
             offset: 0,
@@ -155,6 +171,7 @@ impl Panel {
             search_query: None,
             search_kind: SearchKind::Name,
             selected_paths: HashSet::new(),
+            selection_range: None,
         }
     }
 
@@ -169,7 +186,14 @@ impl Panel {
     /// (navigation, toggling hidden files, renaming, etc.) funnels through so the
     /// panel's displayed state never drifts from what's actually in `entries`.
     pub fn refresh(&mut self) {
-        let entries = if self.recursive {
+        self.finish_selection_range();
+        let entries = if let Some(archive) = &self.archive {
+            archive::list(
+                archive,
+                self.cwd.strip_prefix(archive).unwrap_or(Path::new("")),
+                self.show_hidden,
+            )
+        } else if self.recursive {
             fsops::read_dir_recursive(&self.cwd, self.show_hidden)
         } else {
             fsops::read_dir(&self.cwd, self.show_hidden)
@@ -181,6 +205,11 @@ impl Panel {
                 self.error = None;
             }
             Err(e) => {
+                if self.archive.is_some() {
+                    self.entries.clear();
+                    self.error = Some(e.to_string());
+                    return;
+                }
                 // The directory could not be read (deleted, unmounted drive, etc).
                 // Try to fall back to a directory that still exists rather than
                 // leaving the panel stuck on a dead path.
@@ -204,6 +233,8 @@ impl Panel {
 
         self.apply_search_filter();
         self.apply_sort();
+        self.selected_paths
+            .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
         // Clamp selection in case the new listing is shorter than before (e.g. a file
         // that was selected got deleted, or we navigated into a smaller directory).
         if self.selected >= self.entries.len() {
@@ -214,6 +245,7 @@ impl Panel {
     /// Sets (or clears, if `query` is blank) the active search filter and re-runs
     /// `refresh()` so the filtered listing is immediately visible.
     pub fn set_search(&mut self, kind: SearchKind, query: String) {
+        self.clear_selection();
         self.search_kind = kind;
         self.search_query = if query.trim().is_empty() {
             None
@@ -225,14 +257,46 @@ impl Panel {
 
     /// Drops the active search filter and shows the full directory listing again.
     pub fn clear_search(&mut self) {
+        self.clear_selection();
         self.search_query = None;
         self.refresh();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+        self.finish_selection_range();
+    }
+
+    pub fn finish_selection_range(&mut self) {
+        self.selection_range = None;
+    }
+
+    pub fn extend_selection(&mut self, target: usize) {
+        if self.entries.is_empty() || target >= self.entries.len() || target == self.selected {
+            return;
+        }
+        let range = self.selection_range.get_or_insert_with(|| SelectionRange {
+            anchor: self.selected,
+            previous_marks: self.selected_paths.clone(),
+        });
+        self.selected_paths.clone_from(&range.previous_marks);
+        for entry in &self.entries[range.anchor.min(target)..=range.anchor.max(target)] {
+            if !entry.is_parent {
+                self.selected_paths.insert(entry.path.clone());
+            }
+        }
+        self.selected = target;
     }
 
     /// Removes entries from `self.entries` that don't match `search_query`.
     /// Called from within `refresh()` after the directory has been (re)read.
     fn apply_search_filter(&mut self) {
-        let Some(query) = self.search_query.as_deref().map(str::trim).filter(|q| !q.is_empty()) else {
+        let Some(query) = self
+            .search_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        else {
             return;
         };
         let lowered = query.to_lowercase();
@@ -357,6 +421,7 @@ impl Panel {
     pub fn enter_selected(&mut self) {
         if let Some(e) = self.current().cloned() {
             if e.is_dir {
+                self.clear_selection();
                 self.cwd = e.path;
                 self.selected = 0;
                 self.offset = 0;
@@ -366,11 +431,28 @@ impl Panel {
         }
     }
 
+    pub fn open_archive(&mut self, path: PathBuf) -> io::Result<()> {
+        archive::list(&path, Path::new(""), self.show_hidden)?;
+        self.clear_selection();
+        self.archive = Some(path.clone());
+        self.cwd = path;
+        self.recursive = false;
+        self.search_query = None;
+        self.selected = 0;
+        self.offset = 0;
+        self.refresh();
+        Ok(())
+    }
+
     /// If the directory just entered contains a subfolder named after today's
     /// date, moves the cursor there instead of leaving it on the first entry -
     /// a convenience for the common daily working-folder layout.
     fn select_todays_folder(&mut self) {
-        if let Some(idx) = self.entries.iter().position(|e| e.is_dir && !e.is_parent && fsops::is_todays_date_name(&e.name)) {
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.is_dir && !e.is_parent && fsops::is_todays_date_name(&e.name))
+        {
             self.selected = idx;
         }
     }
@@ -381,9 +463,13 @@ impl Panel {
     /// search filter, since a plain listing of the parent is the more natural
     /// interpretation of "go up".
     pub fn go_up_dir(&mut self) {
-        if let Some(parent) = self.cwd.parent() {
+        if let Some(parent) = self.cwd.parent().map(Path::to_path_buf) {
+            self.clear_selection();
             let old = self.cwd.clone();
-            self.cwd = parent.to_path_buf();
+            if self.archive.as_ref() == Some(&old) {
+                self.archive = None;
+            }
+            self.cwd = parent;
             self.recursive = false;
             self.search_query = None;
             self.refresh();
@@ -405,7 +491,12 @@ impl Panel {
     /// If `path` isn't a directory (e.g. it no longer exists), falls back to its
     /// parent, and if even that is unavailable, to the process's current directory.
     pub fn set_dir(&mut self, path: PathBuf) {
-        if path.is_dir() {
+        self.clear_selection();
+        self.archive = path
+            .ancestors()
+            .find(|ancestor| archive::is_zip(ancestor) && ancestor.is_file())
+            .map(Path::to_path_buf);
+        if self.archive.is_some() || path.is_dir() {
             self.cwd = path;
         } else if let Some(parent) = path.parent() {
             self.cwd = parent.to_path_buf();
@@ -464,7 +555,11 @@ impl TextPrompt {
         if self.cursor == 0 {
             return;
         }
-        let before = self.text.chars().take(self.cursor.saturating_sub(1)).collect::<String>();
+        let before = self
+            .text
+            .chars()
+            .take(self.cursor.saturating_sub(1))
+            .collect::<String>();
         let after = self.text.chars().skip(self.cursor).collect::<String>();
         self.text = format!("{before}{after}");
         self.cursor = self.cursor.saturating_sub(1);
@@ -491,8 +586,28 @@ pub enum Mode {
     Mkdir(TextPrompt),
     Rename(TextPrompt),
     CreateFile(TextPrompt),
+    ArchivePassword {
+        paths: Vec<std::path::PathBuf>,
+        presets: Vec<String>,
+        selected: usize,
+    },
+    EditArchivePassword {
+        paths: Vec<std::path::PathBuf>,
+        presets: Vec<String>,
+        editing: Option<usize>,
+        prompt: TextPrompt,
+        paste_error: Option<String>,
+    },
+    ExtractPassword {
+        prompt: TextPrompt,
+        paste_error: Option<String>,
+        open_entry: Option<(PathBuf, PathBuf)>,
+    },
     /// Name/content search prompt; `kind` selects which `apply_search_filter` branch runs.
-    Search { kind: SearchKind, prompt: TextPrompt },
+    Search {
+        kind: SearchKind,
+        prompt: TextPrompt,
+    },
     /// A dismissible informational or error popup; any keypress closes it.
     Message(String),
     /// Drive/root picker; `usize` is the highlighted row.
@@ -503,7 +618,12 @@ pub enum Mode {
     Preview(std::path::PathBuf),
     /// "This would overwrite existing files, continue?" popup for a pending
     /// copy/move, holding the destination-colliding source paths.
-    ConfirmOverwrite { op: TransferOp, paths: Vec<std::path::PathBuf> },
+    ConfirmOverwrite {
+        op: TransferOp,
+        paths: Vec<std::path::PathBuf>,
+    },
+    /// "New USB drive detected, switch right panel to it?" yes/no popup.
+    ConfirmSwitchToUsb(std::path::PathBuf),
     /// Full keyboard shortcut reference (F1).
     Help,
 }
@@ -616,23 +736,26 @@ impl App {
     }
 
     /// Detects removable drives that weren't present the last time this ran and
-    /// opens a new tab pair for each, with the right panel pointed at the drive
-    /// (left mirrors whatever the current left panel is showing). Runs once per
-    /// `run` loop iteration, so a newly plugged-in drive shows up within ~100ms.
-    /// Never touches `tab_index`/the currently displayed panels, so it can't
-    /// clobber a tab the user is actively looking at or interrupt what they're doing.
+    /// prompts the user to switch the right panel to the new drive if exactly one
+    /// is detected, or shows a message if multiple drives appear at once.
+    /// Runs once per `run` loop iteration, so a newly plugged-in drive shows up within ~100ms.
+    /// Never interrupts the user if a modal dialog is already active.
     fn check_new_removable_drives(&mut self) {
         let current: HashSet<PathBuf> = fsops::list_roots().into_iter().collect();
         let mut new_roots: Vec<PathBuf> = current.difference(&self.known_roots).cloned().collect();
         new_roots.sort();
-        for root in new_roots {
-            self.tabs.push((self.left.cwd.clone(), root.clone()));
-            // Only surface a message if nothing else is already asking for input,
-            // so this can't steal focus from an in-progress prompt/confirmation.
-            if matches!(self.mode, Mode::Normal) {
-                self.set_message(format!("New drive detected: {} (added as a new tab)", root.display()));
-            }
+
+        // Only process one new drive at a time, and only if we're in Normal mode
+        // (to avoid interrupting an active prompt/confirmation).
+        if new_roots.len() == 1 && matches!(self.mode, Mode::Normal) {
+            let new_drive = new_roots[0].clone();
+            self.mode = Mode::ConfirmSwitchToUsb(new_drive);
+        } else if !new_roots.is_empty() && matches!(self.mode, Mode::Normal) {
+            // Multiple drives detected at once - show a message instead to avoid modal fatigue
+            let drives: Vec<String> = new_roots.iter().map(|p| p.display().to_string()).collect();
+            self.set_message(format!("New drives detected: {}", drives.join(", ")));
         }
+
         self.known_roots = current;
     }
 
@@ -657,6 +780,13 @@ impl App {
         }
     }
 
+    pub fn inactive_panel_mut(&mut self) -> &mut Panel {
+        match self.active {
+            Side::Left => &mut self.right,
+            Side::Right => &mut self.left,
+        }
+    }
+
     pub fn swap_active(&mut self) {
         self.active = match self.active {
             Side::Left => Side::Right,
@@ -673,6 +803,11 @@ impl App {
     pub fn refresh_both(&mut self) {
         self.left.refresh();
         self.right.refresh();
+    }
+
+    pub fn clear_all_selections(&mut self) {
+        self.left.clear_selection();
+        self.right.clear_selection();
     }
 
     /// Opens a dismissible popup showing `msg` (used for both errors and info).
@@ -695,7 +830,9 @@ impl App {
     /// listing can't be a reason Windows fails to fully release the drive.
     #[cfg(target_os = "windows")]
     pub fn relocate_panels_off_drive(&mut self, target: &Path) {
-        let Some(drive) = fsops::windows_drive_prefix(target) else { return; };
+        let Some(drive) = fsops::windows_drive_prefix(target) else {
+            return;
+        };
         let fallback = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         if fsops::windows_drive_prefix(&self.left.cwd).as_deref() == Some(drive.as_str()) {
             self.left.set_dir(fallback.clone());

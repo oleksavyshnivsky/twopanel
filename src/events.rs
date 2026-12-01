@@ -6,6 +6,7 @@
 //! `handle_key`, which routes to a mode-specific handler based on `app.mode`.
 
 use crate::app::{self, App, Mode};
+use crate::archive;
 use crate::fsops;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
@@ -52,15 +53,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             if is_double {
                 // Double-click opens/enters the entry currently under the cursor,
                 // regardless of exactly where on the row the click landed.
-                if let Some(entry) = app.active_panel().current().cloned() {
-                    if !entry.is_parent {
-                        if entry.is_dir {
-                            app.active_panel_mut().enter_selected();
-                        } else if let Err(e) = fsops::open_or_run(&entry.path) {
-                            app.set_message(format!("Could not open file: {}", e));
-                        }
-                    }
-                }
+                enter_or_open(app);
                 return;
             }
 
@@ -96,7 +89,11 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) {
 /// Falls back to an assumed 80-column width if the real size hasn't been recorded
 /// yet (e.g. the very first event before a frame has been drawn).
 fn infer_panel_from_mouse(app: &App, x: u16) -> Option<app::Side> {
-    let width = if app.screen_width > 0 { app.screen_width } else { 80 };
+    let width = if app.screen_width > 0 {
+        app.screen_width
+    } else {
+        80
+    };
     let mid = width / 2;
     if x < mid {
         Some(app::Side::Left)
@@ -114,6 +111,24 @@ fn infer_panel_from_mouse(app: &App, x: u16) -> Option<app::Side> {
 ///   quitting immediately, so a stray Esc (e.g. meant to cancel something else)
 ///   doesn't accidentally close the whole app.
 pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    // Text prompts must preserve the active layout so users can enter localized
+    // filenames. Everywhere else, convert character keys to the command letter
+    // from the same physical key in the Latin layout.
+    let accepts_text = matches!(
+        &app.mode,
+        Mode::Mkdir(_)
+            | Mode::Rename(_)
+            | Mode::CreateFile(_)
+            | Mode::Search { .. }
+            | Mode::EditArchivePassword { .. }
+            | Mode::ExtractPassword { .. }
+    );
+    let code = if accepts_text {
+        code
+    } else {
+        normalize_shortcut_code(code)
+    };
+
     if let Mode::Message(_) = &app.mode {
         app.mode = Mode::Normal;
         return;
@@ -144,9 +159,41 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         Mode::ContextMenu(_) => handle_context_menu(app, code),
         Mode::Preview(_) => handle_preview(app, code),
         Mode::ConfirmOverwrite { .. } => handle_overwrite_confirm(app, code),
+        Mode::ConfirmSwitchToUsb(_) => handle_usb_confirm(app, code),
+        Mode::ArchivePassword { .. } => handle_archive_password(app, code),
+        Mode::EditArchivePassword { .. } => handle_archive_password_edit(app, code, mods),
+        Mode::ExtractPassword { .. } => handle_extract_password(app, code, mods),
         Mode::Message(_) => {}
         Mode::Help => handle_help(app, code),
     }
+}
+
+/// Maps characters produced by Cyrillic layouts back to the Latin letter on the
+/// same physical key. Latin command letters are normalized as well so shortcuts
+/// work with Caps Lock or Shift without changing text-entry behavior.
+fn normalize_shortcut_code(code: KeyCode) -> KeyCode {
+    let KeyCode::Char(c) = code else {
+        return code;
+    };
+
+    let letter = match c {
+        'q' | 'Q' | 'й' | 'Й' => 'q',
+        'a' | 'A' | 'ф' | 'Ф' => 'a',
+        't' | 'T' | 'е' | 'Е' => 't',
+        'y' | 'Y' | 'н' | 'Н' => 'y',
+        'e' | 'E' | 'у' | 'У' => 'e',
+        'h' | 'H' | 'р' | 'Р' => 'h',
+        'j' | 'J' | 'о' | 'О' => 'j',
+        'k' | 'K' | 'л' | 'Л' => 'k',
+        'l' | 'L' | 'д' | 'Д' => 'l',
+        'f' | 'F' | 'а' | 'А' => 'f',
+        'm' | 'M' | 'ь' | 'Ь' => 'm',
+        'b' | 'B' | 'и' | 'И' => 'b',
+        'o' | 'O' | 'щ' | 'Щ' => 'o',
+        other => other,
+    };
+
+    KeyCode::Char(letter)
 }
 
 /// Distinguishes which action a generic `TextPrompt` (Mkdir/Rename/CreateFile)
@@ -292,11 +339,12 @@ fn handle_search_prompt(app: &mut App, code: KeyCode) {
     }
 }
 
-/// Handles the F8/Delete confirmation popup: any key other than y/Y cancels
+/// Handles the F8/Delete confirmation popup: any key other than y/Y (or Ukrainian н/Н) cancels
 /// (mirroring typical "press anything else to back out" confirm-dialog UX).
 fn handle_confirm_delete(app: &mut App, code: KeyCode) {
     match code {
-        KeyCode::Char('y') | KeyCode::Char('Y') => {
+        // Accept 'y'/'Y' (Latin keyboard) and 'н'/'Н' (Ukrainian keyboard - same physical key)
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('н') | KeyCode::Char('Н') => {
             if let Some(entry) = app.active_panel().current().cloned() {
                 if !entry.is_parent {
                     if let Err(e) = fsops::delete_entry(&entry.path) {
@@ -307,6 +355,7 @@ fn handle_confirm_delete(app: &mut App, code: KeyCode) {
                     }
                 }
             }
+            app.active_panel_mut().clear_selection();
             app.active_panel_mut().refresh();
             app.mode = Mode::Normal;
         }
@@ -315,7 +364,10 @@ fn handle_confirm_delete(app: &mut App, code: KeyCode) {
 }
 
 /// Handles the F9 drive/root picker: Up/Down move the highlighted row (clamped to
-/// the list bounds), Enter jumps the active panel there, Esc cancels.
+/// the list bounds), Enter jumps the active panel to the selected disc. Smart
+/// behavior: if the selected disc is the same as the active panel's current disc,
+/// navigate to the folder shown on the non-active panel; otherwise navigate to the
+/// root of the selected disc. Esc cancels.
 fn handle_quickjump(app: &mut App, code: KeyCode) {
     let sel = if let Mode::QuickJump(s) = app.mode {
         s
@@ -331,26 +383,84 @@ fn handle_quickjump(app: &mut App, code: KeyCode) {
         }
         KeyCode::Enter => {
             if let Some(p) = app.roots.get(sel).cloned() {
-                app.active_panel_mut().set_dir(p);
+                // Determine the target directory based on whether the selected disc
+                // is the same as the active panel's current disc.
+                let active_disc = app.active_panel().cwd.clone();
+                let target_dir = if drives_are_same(&p, &active_disc) {
+                    // Same disc: navigate to the folder of the non-active panel
+                    match app.active {
+                        crate::app::Side::Left => app.right.cwd.clone(),
+                        crate::app::Side::Right => app.left.cwd.clone(),
+                    }
+                } else {
+                    // Different disc: check if it's the system disc, use stored dir if available, else root
+                    let home_dir = fsops::get_home_dir();
+                    if drives_are_same(&p, &home_dir) {
+                        // System disc (where home directory is): navigate to home
+                        home_dir
+                    } else {
+                        // Non-system disc: look for a stored directory on this disc in tabs
+                        let mut stored_dir: Option<std::path::PathBuf> = None;
+                        for (left, right) in &app.tabs {
+                            if drives_are_same(&p, left) {
+                                stored_dir = Some(left.clone());
+                                break;
+                            }
+                            if drives_are_same(&p, right) {
+                                stored_dir = Some(right.clone());
+                                break;
+                            }
+                        }
+                        // Use stored directory if found, otherwise use disc root
+                        stored_dir.unwrap_or_else(|| p.clone())
+                    }
+                };
+                app.active_panel_mut().set_dir(target_dir);
             }
             app.mode = Mode::Normal;
+            // Sync the tab pair after navigation to ensure tab state is updated
+            app.sync_tab_pair();
         }
         _ => {}
     }
 }
 
+/// Checks if two paths are on the same disc. On Windows, compares drive letters;
+/// on Unix-like systems, always returns true (single filesystem is the common case).
+#[cfg(target_os = "windows")]
+fn drives_are_same(path1: &std::path::Path, path2: &std::path::Path) -> bool {
+    let drive1 = fsops::windows_drive_prefix(path1);
+    let drive2 = fsops::windows_drive_prefix(path2);
+    drive1 == drive2 && drive1.is_some()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn drives_are_same(_: &std::path::Path, _: &std::path::Path) -> bool {
+    // On Unix-like systems, treat all paths as being on the "same" filesystem
+    // since multi-mount scenarios are rarer and harder to detect without stat calls.
+    true
+}
+
 /// Handles the Ctrl+M / right-click context menu. The menu item order here must
 /// stay in sync with the labels drawn by `ui::draw_context_menu`. Each `sel` value
 /// maps to one action: 0=New Folder, 1=New File, 2=Open With, 3=Add Tab Pair,
-/// 4=Toggle Mark, 5=Toggle Hidden Files, 6=Eject USB.
+/// 4=Toggle Mark, 5=Toggle Hidden Files, 6=Eject USB, 7=Archive.
 fn handle_context_menu(app: &mut App, code: KeyCode) {
-    let sel = if let Mode::ContextMenu(s) = app.mode { s } else { return; };
+    let sel = if let Mode::ContextMenu(s) = app.mode {
+        s
+    } else {
+        return;
+    };
     match code {
         KeyCode::Esc => app.mode = Mode::Normal,
         KeyCode::Up => app.mode = Mode::ContextMenu(sel.saturating_sub(1)),
-        KeyCode::Down => app.mode = Mode::ContextMenu(sel.saturating_add(1).min(6)),
+        KeyCode::Down => app.mode = Mode::ContextMenu(sel.saturating_add(1).min(7)),
         KeyCode::Enter => {
             app.mode = Mode::Normal;
+            if app.active_panel().archive.is_some() && matches!(sel, 0 | 1 | 2 | 7) {
+                app.set_message("ZIP panels are read-only. Use F5 to extract.");
+                return;
+            }
             match sel {
                 0 => {
                     app.mode = Mode::Mkdir(app::TextPrompt::new());
@@ -377,6 +487,7 @@ fn handle_context_menu(app: &mut App, code: KeyCode) {
                 6 => {
                     eject_active_drive(app);
                 }
+                7 => start_archive(app),
                 _ => {}
             }
         }
@@ -405,7 +516,8 @@ fn handle_help(app: &mut App, _code: KeyCode) {
 /// shouldn't abort or block on a message popup for each individual failure.
 fn handle_overwrite_confirm(app: &mut App, code: KeyCode) {
     match code {
-        KeyCode::Char('y') | KeyCode::Char('Y') => {
+        // Accept 'y'/'Y' (Latin keyboard) and 'н'/'Н' (Ukrainian keyboard - same physical key)
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('н') | KeyCode::Char('Н') => {
             if let Mode::ConfirmOverwrite { op, paths } = &app.mode {
                 let dest = app.dest_dir();
                 for src in paths {
@@ -420,10 +532,350 @@ fn handle_overwrite_confirm(app: &mut App, code: KeyCode) {
                     }
                 }
                 app.mode = Mode::Normal;
+                app.active_panel_mut().clear_selection();
                 app.refresh_both();
             }
         }
         _ => app.mode = Mode::Normal,
+    }
+}
+
+/// Handles the "new USB detected, switch right panel?" confirmation popup.
+/// 'y'/'Y' (or Ukrainian 'н'/'Н') switches the right panel to the detected drive,
+/// anything else cancels and returns to normal mode.
+fn handle_usb_confirm(app: &mut App, code: KeyCode) {
+    match code {
+        // Accept 'y'/'Y' (Latin keyboard) and 'н'/'Н' (Ukrainian keyboard - same physical key)
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('н') | KeyCode::Char('Н') => {
+            if let Mode::ConfirmSwitchToUsb(drive) = &app.mode {
+                let drive = drive.clone();
+                app.right.set_dir(drive);
+                app.mode = Mode::Normal;
+            }
+        }
+        _ => app.mode = Mode::Normal,
+    }
+}
+
+fn start_archive(app: &mut App) {
+    if app.active_panel().archive.is_some() || app.inactive_panel().archive.is_some() {
+        app.set_message("ZIP panels cannot be used to create archives.");
+        return;
+    }
+    let paths: Vec<_> = app
+        .active_panel()
+        .selected_entries()
+        .into_iter()
+        .filter(|entry| !entry.is_parent)
+        .map(|entry| entry.path)
+        .collect();
+    if paths.is_empty() {
+        app.set_message("No files selected for archiving.");
+        return;
+    }
+    let saved = fsops::load_archive_passwords();
+    app.mode = Mode::ArchivePassword {
+        paths,
+        presets: fsops::archive_password_presets(&saved),
+        selected: 0,
+    };
+}
+
+fn handle_archive_password(app: &mut App, code: KeyCode) {
+    let (paths, presets, selected) = match &app.mode {
+        Mode::ArchivePassword {
+            paths,
+            presets,
+            selected,
+        } => (paths.clone(), presets.clone(), *selected),
+        _ => return,
+    };
+    match code {
+        KeyCode::Esc => app.mode = Mode::Normal,
+        KeyCode::Up => {
+            app.mode = Mode::ArchivePassword {
+                paths,
+                presets,
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Down => {
+            let next = selected
+                .saturating_add(1)
+                .min(presets.len().saturating_sub(1));
+            app.mode = Mode::ArchivePassword {
+                paths,
+                presets,
+                selected: next,
+            };
+        }
+        KeyCode::Char('a') => {
+            app.mode = Mode::EditArchivePassword {
+                paths,
+                presets,
+                editing: None,
+                prompt: app::TextPrompt::new(),
+                paste_error: None,
+            };
+        }
+        KeyCode::Char('e') if selected >= fsops::ARCHIVE_DATE_PRESET_COUNT => {
+            let prompt = app::TextPrompt::with_text(presets[selected].clone());
+            app.mode = Mode::EditArchivePassword {
+                paths,
+                presets,
+                editing: Some(selected - fsops::ARCHIVE_DATE_PRESET_COUNT),
+                prompt,
+                paste_error: None,
+            };
+        }
+        KeyCode::Delete if selected >= fsops::ARCHIVE_DATE_PRESET_COUNT => {
+            let mut saved = presets
+                .into_iter()
+                .skip(fsops::ARCHIVE_DATE_PRESET_COUNT)
+                .collect::<Vec<_>>();
+            saved.remove(selected - fsops::ARCHIVE_DATE_PRESET_COUNT);
+            match fsops::save_archive_passwords(&saved) {
+                Ok(()) => {
+                    app.mode = Mode::ArchivePassword {
+                        paths,
+                        presets: fsops::archive_password_presets(&saved),
+                        selected: selected.saturating_sub(1),
+                    };
+                }
+                Err(e) => app.set_message(format!("Could not save password presets: {}", e)),
+            }
+        }
+        KeyCode::Enter => {
+            let Some(password) = presets.get(selected) else {
+                return;
+            };
+            match fsops::find_archive_backend() {
+                Err(e) => app.set_message(e.to_string()),
+                Ok(backend) => {
+                    let source = app.active_panel().cwd.clone();
+                    let destination = app.dest_dir();
+                    match fsops::create_zip_archive(
+                        &backend,
+                        &source,
+                        &destination,
+                        &paths,
+                        password,
+                    ) {
+                        Ok(archive) => {
+                            app.clear_all_selections();
+                            app.inactive_panel_mut().refresh();
+                            app.inactive_panel_mut().select_path(&archive);
+                            app.set_message(format!(
+                                "Created {}",
+                                archive.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                        }
+                        Err(e) => app.set_message(format!("Could not create ZIP archive: {}", e)),
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_archive_password_edit(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    #[cfg(windows)]
+    if is_password_paste_shortcut(code, mods) {
+        apply_password_paste(app, read_windows_clipboard());
+        return;
+    }
+
+    // Control shortcuts should never insert their letter into a password.
+    if matches!(code, KeyCode::Char(_))
+        && mods.contains(KeyModifiers::CONTROL)
+        && !mods.contains(KeyModifiers::ALT)
+    {
+        return;
+    }
+
+    let (paths, presets, editing) = match &app.mode {
+        Mode::EditArchivePassword {
+            paths,
+            presets,
+            editing,
+            ..
+        } => (paths.clone(), presets.clone(), *editing),
+        _ => return,
+    };
+    match code {
+        KeyCode::Esc => {
+            app.mode = Mode::ArchivePassword {
+                paths,
+                presets,
+                selected: editing.map_or(0, |index| index + fsops::ARCHIVE_DATE_PRESET_COUNT),
+            };
+        }
+        KeyCode::Enter => {
+            let password = match &app.mode {
+                Mode::EditArchivePassword { prompt, .. } => prompt.text.clone(),
+                _ => return,
+            };
+            if password.is_empty() {
+                app.set_message("Archive password cannot be empty.");
+                return;
+            }
+            let mut saved = presets
+                .into_iter()
+                .skip(fsops::ARCHIVE_DATE_PRESET_COUNT)
+                .collect::<Vec<_>>();
+            match editing {
+                Some(index) if index < saved.len() => saved[index] = password,
+                Some(_) => {}
+                None => saved.push(password),
+            }
+            match fsops::save_archive_passwords(&saved) {
+                Ok(()) => {
+                    let selected = editing.map_or(
+                        saved.len().saturating_sub(1) + fsops::ARCHIVE_DATE_PRESET_COUNT,
+                        |index| index + fsops::ARCHIVE_DATE_PRESET_COUNT,
+                    );
+                    app.mode = Mode::ArchivePassword {
+                        paths,
+                        presets: fsops::archive_password_presets(&saved),
+                        selected,
+                    };
+                }
+                Err(e) => app.set_message(format!("Could not save password presets: {}", e)),
+            }
+        }
+        KeyCode::Backspace => {
+            if let Mode::EditArchivePassword { prompt, .. } = &mut app.mode {
+                prompt.delete_back();
+            }
+        }
+        KeyCode::Left => {
+            if let Mode::EditArchivePassword { prompt, .. } = &mut app.mode {
+                prompt.move_left();
+            }
+        }
+        KeyCode::Right => {
+            if let Mode::EditArchivePassword { prompt, .. } = &mut app.mode {
+                prompt.move_right();
+            }
+        }
+        KeyCode::Home => {
+            if let Mode::EditArchivePassword { prompt, .. } = &mut app.mode {
+                prompt.cursor = 0;
+            }
+        }
+        KeyCode::End => {
+            if let Mode::EditArchivePassword { prompt, .. } = &mut app.mode {
+                prompt.cursor = prompt.text.chars().count();
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Mode::EditArchivePassword { prompt, .. } = &mut app.mode {
+                prompt.insert_char(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+fn is_password_paste_shortcut(code: KeyCode, mods: KeyModifiers) -> bool {
+    (mods.contains(KeyModifiers::CONTROL)
+        && !mods.contains(KeyModifiers::ALT)
+        && matches!(code, KeyCode::Char('v' | 'V' | 'м' | 'М' | '\u{16}')))
+        || (code == KeyCode::Insert && mods == KeyModifiers::SHIFT)
+}
+
+#[cfg(any(windows, test))]
+fn apply_password_paste(app: &mut App, result: Result<String, String>) {
+    let (prompt, paste_error) = match &mut app.mode {
+        Mode::EditArchivePassword {
+            prompt,
+            paste_error,
+            ..
+        }
+        | Mode::ExtractPassword {
+            prompt,
+            paste_error,
+            ..
+        } => (prompt, paste_error),
+        _ => return,
+    };
+    match result {
+        Ok(text) if text.chars().any(char::is_control) => {
+            *paste_error = Some("Clipboard contains control characters or line breaks.".into());
+        }
+        Ok(text) => {
+            for ch in text.chars() {
+                prompt.insert_char(ch);
+            }
+            *paste_error = None;
+        }
+        Err(error) => *paste_error = Some(error),
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard() -> Result<String, String> {
+    use std::{io, ptr, slice};
+    use winapi::um::errhandlingapi::SetLastError;
+    use winapi::um::winbase::{GlobalLock, GlobalSize, GlobalUnlock};
+    use winapi::um::winuser::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, CF_UNICODETEXT,
+    };
+
+    // The clipboard owns the global-memory handle; copy its UTF-16 data before
+    // unlocking it and closing the clipboard.
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return Err(format!(
+                "Could not open clipboard: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let result = (|| {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return Err("Clipboard does not contain text.".to_string());
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return Err(format!(
+                    "Could not read clipboard: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let size = GlobalSize(handle);
+            if size < 2 || size % 2 != 0 || size > isize::MAX as usize {
+                return Err("Clipboard text has an invalid size.".to_string());
+            }
+            let data = GlobalLock(handle).cast::<u16>();
+            if data.is_null() {
+                return Err(format!(
+                    "Could not lock clipboard: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let units = slice::from_raw_parts(data, size / 2);
+            let text = match units.iter().position(|&unit| unit == 0) {
+                Some(end) => String::from_utf16(&units[..end])
+                    .map_err(|_| "Clipboard text is not valid Unicode.".to_string()),
+                None => Err("Clipboard text is not terminated.".to_string()),
+            };
+            SetLastError(0);
+            let unlocked = GlobalUnlock(handle);
+            let error = io::Error::last_os_error();
+            if unlocked == 0 && error.raw_os_error() != Some(0) {
+                return Err(format!("Could not unlock clipboard: {error}"));
+            }
+            text
+        })();
+        if CloseClipboard() == 0 {
+            return Err(format!(
+                "Could not close clipboard: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        result
     }
 }
 
@@ -435,6 +887,27 @@ fn handle_overwrite_confirm(app: &mut App, code: KeyCode) {
 /// keep the current tab's bookmark up to date on every keystroke rather than
 /// tracking exactly which branches need it.
 fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    let extending_selection = matches!(code, KeyCode::Up | KeyCode::Down)
+        && mods.contains(KeyModifiers::SHIFT)
+        && !mods.contains(KeyModifiers::CONTROL);
+    if !extending_selection {
+        app.active_panel_mut().finish_selection_range();
+    }
+    if app.active_panel().archive.is_some()
+        && (matches!(
+            code,
+            KeyCode::F(2)
+                | KeyCode::F(3)
+                | KeyCode::F(6)
+                | KeyCode::F(7)
+                | KeyCode::F(8)
+                | KeyCode::Delete
+        ) || matches!(code, KeyCode::Char('b') if mods.contains(KeyModifiers::CONTROL))
+            || matches!(code, KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)))
+    {
+        app.set_message("ZIP panels are read-only. Use F5 to extract.");
+        return;
+    }
     match code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::F(1) => app.mode = Mode::Help,
@@ -445,8 +918,20 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         KeyCode::PageDown if mods.contains(KeyModifiers::CONTROL) => app.next_tab(),
         KeyCode::PageUp => app.active_panel_mut().page_up(12),
         KeyCode::PageDown => app.active_panel_mut().page_down(12),
-        KeyCode::Up if mods.contains(KeyModifiers::CONTROL) => app.active_panel_mut().toggle_selected(-1),
-        KeyCode::Down if mods.contains(KeyModifiers::CONTROL) => app.active_panel_mut().toggle_selected(1),
+        KeyCode::Up if mods.contains(KeyModifiers::CONTROL) => {
+            app.active_panel_mut().toggle_selected(-1)
+        }
+        KeyCode::Down if mods.contains(KeyModifiers::CONTROL) => {
+            app.active_panel_mut().toggle_selected(1)
+        }
+        KeyCode::Up if extending_selection => {
+            let panel = app.active_panel_mut();
+            panel.extend_selection(panel.selected.saturating_sub(1));
+        }
+        KeyCode::Down if extending_selection => {
+            let panel = app.active_panel_mut();
+            panel.extend_selection((panel.selected + 1).min(panel.entries.len().saturating_sub(1)));
+        }
         KeyCode::Up | KeyCode::Char('k') => app.active_panel_mut().move_up(),
         KeyCode::Down | KeyCode::Char('j') => app.active_panel_mut().move_down(),
         KeyCode::Home => app.active_panel_mut().go_top(),
@@ -458,7 +943,7 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 enter_or_open(app);
             }
         }
-        KeyCode::Enter => enter_or_open(app),
+        KeyCode::Enter | KeyCode::Right => enter_or_open(app),
         KeyCode::Char('h') => {
             if mods.contains(KeyModifiers::CONTROL) {
                 app.toggle_hidden_files();
@@ -496,20 +981,39 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             app.roots = fsops::list_roots();
             app.mode = Mode::QuickJump(0);
         }
-        KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL) => {
-            app.mode = Mode::Search {
-                kind: app::SearchKind::Name,
-                prompt: app::TextPrompt::new(),
-            };
-        }
         KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT) => {
             app.mode = Mode::Search {
                 kind: app::SearchKind::Content,
                 prompt: app::TextPrompt::new(),
             };
         }
+        KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL) => {
+            app.mode = Mode::Search {
+                kind: app::SearchKind::Name,
+                prompt: app::TextPrompt::new(),
+            };
+        }
         KeyCode::Char('m') if mods.contains(KeyModifiers::CONTROL) => {
             app.mode = Mode::ContextMenu(0);
+        }
+        KeyCode::Char('a') if mods.contains(KeyModifiers::CONTROL) => start_archive(app),
+        KeyCode::Char('o')
+            if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) =>
+        {
+            let source = app.active_panel();
+            let path = source.cwd.clone();
+            let unavailable = source
+                .archive
+                .as_ref()
+                .map_or_else(|| !path.is_dir(), |archive| !archive.is_file());
+            if unavailable {
+                app.set_message("The active panel's path is no longer available.");
+            } else if app.inactive_panel().cwd != path {
+                let other = app.inactive_panel_mut();
+                other.search_query = None;
+                other.recursive = false;
+                other.set_dir(path);
+            }
         }
         KeyCode::Char('e') if mods.contains(KeyModifiers::CONTROL) => {
             eject_active_drive(app);
@@ -535,6 +1039,17 @@ fn enter_or_open(app: &mut App) {
             app.active_panel_mut().go_up_dir();
         } else if entry.is_dir {
             app.active_panel_mut().enter_selected();
+        } else if let Some(archive_path) = app.active_panel().archive.clone() {
+            match entry.path.strip_prefix(&archive_path) {
+                Ok(relative) => {
+                    open_archive_entry(app, archive_path.clone(), relative.to_path_buf(), None)
+                }
+                Err(e) => app.set_message(format!("Could not open ZIP entry: {}", e)),
+            }
+        } else if archive::is_zip(&entry.path) {
+            if let Err(e) = app.active_panel_mut().open_archive(entry.path) {
+                app.set_message(format!("Could not open ZIP: {}", e));
+            }
         } else if let Err(e) = fsops::open_or_run(&entry.path) {
             app.set_message(format!("Could not open file: {}", e));
         }
@@ -551,6 +1066,14 @@ fn enter_or_open(app: &mut App) {
 /// copied immediately so a large batch isn't held up waiting on confirmation for
 /// the few that do.
 fn do_copy(app: &mut App) {
+    if app.inactive_panel().archive.is_some() {
+        app.set_message("Cannot copy into a ZIP panel.");
+        return;
+    }
+    if app.active_panel().archive.is_some() {
+        extract_selected(app, None);
+        return;
+    }
     let panel = app.active_panel();
     let entries = panel.selected_entries();
     if entries.is_empty() {
@@ -580,8 +1103,13 @@ fn do_copy(app: &mut App) {
         }
     }
     if !pending.is_empty() {
-        app.mode = Mode::ConfirmOverwrite { op: app::TransferOp::Copy, paths: pending };
+        app.active_panel_mut().clear_selection();
+        app.mode = Mode::ConfirmOverwrite {
+            op: app::TransferOp::Copy,
+            paths: pending,
+        };
     } else {
+        app.active_panel_mut().clear_selection();
         app.refresh_both();
     }
 }
@@ -589,6 +1117,10 @@ fn do_copy(app: &mut App) {
 /// F6: same collision-batching strategy as `do_copy`, but moves entries instead
 /// (see `fsops::move_entry` for the rename-with-copy-fallback logic).
 fn do_move(app: &mut App) {
+    if app.inactive_panel().archive.is_some() {
+        app.set_message("Cannot move into a ZIP panel.");
+        return;
+    }
     let panel = app.active_panel();
     let entries = panel.selected_entries();
     if entries.is_empty() {
@@ -618,9 +1150,144 @@ fn do_move(app: &mut App) {
         }
     }
     if !pending.is_empty() {
-        app.mode = Mode::ConfirmOverwrite { op: app::TransferOp::Move, paths: pending };
+        app.active_panel_mut().clear_selection();
+        app.mode = Mode::ConfirmOverwrite {
+            op: app::TransferOp::Move,
+            paths: pending,
+        };
     } else {
+        app.active_panel_mut().clear_selection();
         app.refresh_both();
+    }
+}
+
+fn extract_selected(app: &mut App, password: Option<&str>) {
+    let panel = app.active_panel();
+    let Some(archive_path) = panel.archive.clone() else {
+        return;
+    };
+    let directory = panel
+        .cwd
+        .strip_prefix(&archive_path)
+        .unwrap_or(std::path::Path::new(""))
+        .to_path_buf();
+    let selections: Vec<_> = panel
+        .selected_entries()
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .path
+                .strip_prefix(&archive_path)
+                .ok()
+                .map(std::path::Path::to_path_buf)
+        })
+        .collect();
+    if selections.is_empty() {
+        return;
+    }
+    if password.is_none() {
+        match archive::needs_password(&archive_path, &selections) {
+            Ok(true) => {
+                app.mode = Mode::ExtractPassword {
+                    prompt: app::TextPrompt::new(),
+                    paste_error: None,
+                    open_entry: None,
+                };
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                app.set_message(format!("Could not read ZIP: {}", e));
+                return;
+            }
+        }
+    }
+    let result = archive::extract(
+        &archive_path,
+        &directory,
+        &selections,
+        &app.dest_dir(),
+        password,
+    );
+    app.mode = Mode::Normal;
+    match result {
+        Ok(()) => {
+            app.active_panel_mut().clear_selection();
+            app.refresh_both();
+        }
+        Err(e) => {
+            app.inactive_panel_mut().refresh();
+            app.set_message(format!("Extraction failed: {}", e));
+        }
+    }
+}
+
+fn open_archive_entry(
+    app: &mut App,
+    archive_path: std::path::PathBuf,
+    entry: std::path::PathBuf,
+    password: Option<&str>,
+) {
+    if password.is_none() {
+        match archive::needs_password(&archive_path, std::slice::from_ref(&entry)) {
+            Ok(true) => {
+                app.mode = Mode::ExtractPassword {
+                    prompt: app::TextPrompt::new(),
+                    paste_error: None,
+                    open_entry: Some((archive_path, entry)),
+                };
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                app.set_message(format!("Could not read ZIP: {}", e));
+                return;
+            }
+        }
+    }
+    app.mode = Mode::Normal;
+    if let Err(e) = archive::open_file(&archive_path, &entry, password, fsops::open_or_run) {
+        app.set_message(format!("Could not open ZIP entry: {}", e));
+    }
+}
+
+fn handle_extract_password(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    #[cfg(windows)]
+    if is_password_paste_shortcut(code, mods) {
+        apply_password_paste(app, read_windows_clipboard());
+        return;
+    }
+    if code == KeyCode::Esc {
+        app.mode = Mode::Normal;
+        return;
+    }
+    if code == KeyCode::Enter {
+        if let Mode::ExtractPassword {
+            prompt, open_entry, ..
+        } = &app.mode
+        {
+            let password = prompt.text.clone();
+            if let Some((archive, entry)) = open_entry.clone() {
+                open_archive_entry(app, archive, entry, Some(&password));
+            } else {
+                extract_selected(app, Some(&password));
+            }
+        }
+        return;
+    }
+    if mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) {
+        return;
+    }
+    if let Mode::ExtractPassword { prompt, .. } = &mut app.mode {
+        match code {
+            KeyCode::Backspace => prompt.delete_back(),
+            KeyCode::Left => prompt.move_left(),
+            KeyCode::Right => prompt.move_right(),
+            KeyCode::Home => prompt.cursor = 0,
+            KeyCode::End => prompt.cursor = prompt.text.chars().count(),
+            KeyCode::Char(c) if !c.is_control() => prompt.insert_char(c),
+            _ => {}
+        }
     }
 }
 
@@ -679,11 +1346,237 @@ mod tests {
     }
 
     #[test]
+    fn localized_shortcut_letters_use_latin_physical_key() {
+        assert_eq!(
+            normalize_shortcut_code(KeyCode::Char('й')),
+            KeyCode::Char('q')
+        );
+        assert_eq!(
+            normalize_shortcut_code(KeyCode::Char('о')),
+            KeyCode::Char('j')
+        );
+        assert_eq!(
+            normalize_shortcut_code(KeyCode::Char('р')),
+            KeyCode::Char('h')
+        );
+        assert_eq!(
+            normalize_shortcut_code(KeyCode::Char('а')),
+            KeyCode::Char('f')
+        );
+        assert_eq!(
+            normalize_shortcut_code(KeyCode::Char('ь')),
+            KeyCode::Char('m')
+        );
+        assert_eq!(
+            normalize_shortcut_code(KeyCode::Char('Н')),
+            KeyCode::Char('y')
+        );
+    }
+
+    #[test]
+    fn localized_command_open_context_menu() {
+        let mut app = App::new(PathBuf::from("."), PathBuf::from("."));
+
+        handle_key(&mut app, KeyCode::Char('ь'), KeyModifiers::CONTROL);
+
+        assert!(matches!(app.mode, Mode::ContextMenu(0)));
+    }
+
+    #[test]
+    fn ctrl_o_opens_active_directory_in_other_panel() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("left");
+        let right = temp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let mut app = App::new(left.clone(), right.clone());
+        app.right.recursive = true;
+        app.right.search_query = Some("old filter".into());
+        app.right.selected_paths.insert(right.join("marked"));
+
+        handle_key(&mut app, KeyCode::Char('щ'), KeyModifiers::CONTROL);
+        assert_eq!(app.right.cwd, left);
+        assert!(!app.right.recursive);
+        assert!(app.right.search_query.is_none());
+        assert!(app.right.selected_paths.is_empty());
+        assert_eq!(app.tabs[app.tab_index].1, app.right.cwd);
+        assert_eq!(app.active, app::Side::Left);
+        app.right.selected_paths.insert(left.join("marked"));
+        handle_key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(app.right.selected_paths.contains(&left.join("marked")));
+
+        app.right.set_dir(right.clone());
+        app.swap_active();
+        handle_key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(app.left.cwd, right);
+        assert_eq!(app.active, app::Side::Right);
+        assert_eq!(app.tabs[app.tab_index].0, app.left.cwd);
+    }
+
+    #[test]
+    fn ctrl_o_opens_archive_subdirectory_in_other_panel() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("test.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file("folder/file.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"data").unwrap();
+        zip.finish().unwrap();
+        let mut app = App::new(temp.path().to_path_buf(), temp.path().to_path_buf());
+        app.left.open_archive(zip_path.clone()).unwrap();
+        app.left.select_path(&zip_path.join("folder"));
+        app.left.enter_selected();
+
+        handle_key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+
+        assert_eq!(app.right.cwd, zip_path.join("folder"));
+        assert_eq!(app.right.archive.as_ref(), Some(&zip_path));
+        assert!(app
+            .right
+            .entries
+            .iter()
+            .any(|entry| entry.name == "file.txt"));
+        assert_eq!(app.tabs[app.tab_index].1, app.right.cwd);
+    }
+
+    #[test]
+    fn ctrl_o_keeps_other_panel_when_active_path_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let mut app = App::new(source.clone(), destination.clone());
+        std::fs::remove_dir(&source).unwrap();
+        handle_key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(matches!(app.mode, Mode::Message(_)));
+        assert_eq!(app.right.cwd, destination);
+    }
+
+    #[test]
+    fn text_prompts_keep_localized_characters() {
+        let mut app = App::new(PathBuf::from("."), PathBuf::from("."));
+        app.mode = Mode::Mkdir(TextPrompt::new());
+
+        handle_key(&mut app, KeyCode::Char('й'), KeyModifiers::empty());
+
+        let Mode::Mkdir(prompt) = app.mode else {
+            panic!("prompt mode changed");
+        };
+        assert_eq!(prompt.text, "й");
+    }
+
+    #[test]
+    fn password_paste_inserts_unicode_at_cursor_and_preserves_input_on_error() {
+        let mut app = App::new(PathBuf::from("."), PathBuf::from("."));
+        let mut prompt = TextPrompt::with_text("ab");
+        prompt.move_left();
+        app.mode = Mode::EditArchivePassword {
+            paths: vec![],
+            presets: vec![],
+            editing: None,
+            prompt,
+            paste_error: None,
+        };
+
+        apply_password_paste(&mut app, Ok("пароль🔑".into()));
+        apply_password_paste(&mut app, Ok("bad\nvalue".into()));
+        let Mode::EditArchivePassword {
+            prompt,
+            paste_error,
+            ..
+        } = &app.mode
+        else {
+            panic!("password editor closed");
+        };
+        assert_eq!(prompt.text, "aпароль🔑b");
+        assert_eq!(prompt.cursor, 8);
+        assert!(paste_error.is_some());
+
+        apply_password_paste(&mut app, Err("Clipboard unavailable".into()));
+        let Mode::EditArchivePassword {
+            prompt,
+            paste_error,
+            ..
+        } = &app.mode
+        else {
+            panic!("password editor closed");
+        };
+        assert_eq!(prompt.text, "aпароль🔑b");
+        assert_eq!(paste_error.as_deref(), Some("Clipboard unavailable"));
+
+        apply_password_paste(&mut app, Ok("!".into()));
+        let Mode::EditArchivePassword {
+            prompt,
+            paste_error,
+            ..
+        } = &app.mode
+        else {
+            panic!("password editor closed");
+        };
+        assert_eq!(prompt.text, "aпароль🔑!b");
+        assert!(paste_error.is_none());
+    }
+
+    #[test]
+    fn password_editor_does_not_insert_control_shortcut_letters() {
+        let mut app = App::new(PathBuf::from("."), PathBuf::from("."));
+        app.mode = Mode::EditArchivePassword {
+            paths: vec![],
+            presets: vec![],
+            editing: None,
+            prompt: TextPrompt::new(),
+            paste_error: None,
+        };
+        handle_key(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        handle_key(&mut app, KeyCode::Char('x'), KeyModifiers::empty());
+        let Mode::EditArchivePassword { prompt, .. } = app.mode else {
+            panic!("password editor closed");
+        };
+        assert_eq!(prompt.text, "x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn password_paste_shortcuts_do_not_capture_altgr() {
+        assert!(is_password_paste_shortcut(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(is_password_paste_shortcut(
+            KeyCode::Char('м'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(is_password_paste_shortcut(
+            KeyCode::Insert,
+            KeyModifiers::SHIFT
+        ));
+        assert!(!is_password_paste_shortcut(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        ));
+        assert!(!is_password_paste_shortcut(
+            KeyCode::Char('v'),
+            KeyModifiers::empty()
+        ));
+    }
+
+    #[test]
     fn mouse_panel_detection_uses_terminal_width() {
         let app = App::new(PathBuf::from("."), PathBuf::from("."));
-        let app = App { screen_width: 120, ..app };
-        assert!(matches!(infer_panel_from_mouse(&app, 10), Some(app::Side::Left)));
-        assert!(matches!(infer_panel_from_mouse(&app, 60), Some(app::Side::Right)));
+        let app = App {
+            screen_width: 120,
+            ..app
+        };
+        assert!(matches!(
+            infer_panel_from_mouse(&app, 10),
+            Some(app::Side::Left)
+        ));
+        assert!(matches!(
+            infer_panel_from_mouse(&app, 60),
+            Some(app::Side::Right)
+        ));
     }
 
     #[test]
@@ -713,5 +1606,190 @@ mod tests {
         panel.toggle_selected(1);
         assert!(panel.selected_paths.contains(&PathBuf::from("./a.txt")));
         assert_eq!(panel.selected, 1);
+    }
+
+    #[test]
+    fn shift_arrows_extend_and_shrink_range_without_losing_existing_marks() {
+        let mut app = App::new(PathBuf::from("."), PathBuf::from("."));
+        app.left.entries = ["..", "a", "b", "c", "d"]
+            .into_iter()
+            .map(|name| fsops::Entry {
+                name: name.into(),
+                path: PathBuf::from(name),
+                is_dir: name == "..",
+                size: 0,
+                modified: None,
+                is_parent: name == "..",
+            })
+            .collect();
+        app.left.selected = 1;
+        app.left.selected_paths.insert(PathBuf::from("c"));
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(app.left.selected, 2);
+        assert_eq!(
+            app.left.selected_paths,
+            ["a", "b", "c"].into_iter().map(PathBuf::from).collect()
+        );
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        handle_key(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        handle_key(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        handle_key(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        assert_eq!(app.left.selected, 0);
+        assert_eq!(
+            app.left.selected_paths,
+            ["a", "c"].into_iter().map(PathBuf::from).collect()
+        );
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(
+            app.left.selected_paths,
+            ["a", "b", "c"].into_iter().map(PathBuf::from).collect()
+        );
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::CONTROL);
+        assert!(!app.left.selected_paths.contains(&PathBuf::from("b")));
+    }
+
+    #[test]
+    fn shift_selected_files_are_copied_with_f5() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(source.join(name), name).unwrap();
+        }
+        let mut app = App::new(source.clone(), destination.clone());
+        app.left.select_path(&source.join("a.txt"));
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::empty());
+        assert_eq!(
+            std::fs::read_to_string(destination.join("a.txt")).unwrap(),
+            "a.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("b.txt")).unwrap(),
+            "b.txt"
+        );
+        assert!(!destination.join("c.txt").exists());
+    }
+
+    #[test]
+    fn shift_selected_zip_entries_are_extracted_with_f5() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let zip_path = temp.path().join("test.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let mut app = App::new(temp.path().to_path_buf(), destination.clone());
+        app.left.open_archive(zip_path.clone()).unwrap();
+        app.left.select_path(&zip_path.join("a.txt"));
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::empty());
+        assert_eq!(
+            std::fs::read_to_string(destination.join("a.txt")).unwrap(),
+            "a.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("b.txt")).unwrap(),
+            "b.txt"
+        );
+        assert!(!destination.join("c.txt").exists());
+    }
+
+    #[test]
+    fn directory_navigation_clears_marks() {
+        use crate::app::Panel;
+
+        let mut panel = Panel::new(std::env::current_dir().unwrap());
+        panel.selected_paths.insert(PathBuf::from("./marked.txt"));
+
+        panel.set_dir(std::env::current_dir().unwrap());
+
+        assert!(panel.selected_paths.is_empty());
+    }
+
+    #[test]
+    fn search_change_clears_marks() {
+        use crate::app::{Panel, SearchKind};
+
+        let mut panel = Panel::new(std::env::current_dir().unwrap());
+        panel.selected_paths.insert(PathBuf::from("./marked.txt"));
+
+        panel.set_search(SearchKind::Name, "unlikely-match".to_string());
+
+        assert!(panel.selected_paths.is_empty());
+    }
+
+    #[test]
+    fn zip_navigation_and_f5_extract_encrypted_file() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "twopanel-zip-events-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = base.join("source");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let zip_path = source.join("test.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file(
+            "folder/secret.txt",
+            zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, "secret"),
+        )
+        .unwrap();
+        zip.write_all(b"contents").unwrap();
+        zip.finish().unwrap();
+
+        let mut app = App::new(source.clone(), dest.clone());
+        app.left.select_path(&zip_path);
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(app.left.archive.as_ref(), Some(&zip_path));
+        app.left.select_path(&zip_path.join("folder"));
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        app.add_panel();
+        assert_eq!(app.left.archive.as_ref(), Some(&zip_path));
+        assert_eq!(app.left.cwd, zip_path.join("folder"));
+        app.left
+            .select_path(&zip_path.join("folder").join("secret.txt"));
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert!(matches!(
+            app.mode,
+            Mode::ExtractPassword {
+                open_entry: Some(_),
+                ..
+            }
+        ));
+        handle_key(&mut app, KeyCode::Esc, KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::F(8), KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::Message(_)));
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::F(5), KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::ExtractPassword { .. }));
+        for ch in "secret".chars() {
+            handle_key(&mut app, KeyCode::Char(ch), KeyModifiers::empty());
+        }
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::empty());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(std::fs::read(dest.join("secret.txt")).unwrap(), b"contents");
+        handle_key(&mut app, KeyCode::Backspace, KeyModifiers::empty());
+        handle_key(&mut app, KeyCode::Backspace, KeyModifiers::empty());
+        assert!(app.left.archive.is_none());
+        assert_eq!(app.left.cwd, source);
+        assert_eq!(app.left.current().unwrap().path, zip_path);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

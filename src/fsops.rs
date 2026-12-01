@@ -10,10 +10,11 @@
 
 use chrono::{DateTime, Local, Utc};
 use std::fs;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Which column a directory listing is currently ordered by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,26 +43,101 @@ pub struct Entry {
 /// `mode`, matching the layout convention of most file managers; within each group,
 /// the requested `mode` breaks ties (name is used as a secondary key everywhere so
 /// ordering stays stable/deterministic for entries with equal size or timestamp).
+/// Ukrainian character collation is applied for proper handling of Cyrillic letters.
 pub fn sort_entries(entries: &mut [Entry], mode: SortMode) {
     entries.sort_by(|a, b| {
-        match (a.is_dir, b.is_dir) {
+        match (a.is_parent, b.is_parent) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             _ => std::cmp::Ordering::Equal,
         }
+        .then_with(|| match (a.is_dir, b.is_dir) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Equal,
+        })
         .then_with(|| match mode {
-            SortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortMode::Name => ukrainian_collate(&a.name).cmp(&ukrainian_collate(&b.name)),
             // Size and Date sort largest/newest first (descending), which is the
             // more commonly useful order for those columns.
-            SortMode::Size => b.size.cmp(&a.size).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            SortMode::Size => b
+                .size
+                .cmp(&a.size)
+                .then_with(|| ukrainian_collate(&a.name).cmp(&ukrainian_collate(&b.name))),
             SortMode::Date => {
-                let a_time = a.modified.unwrap_or(SystemTime::UNIX_EPOCH).duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-                let b_time = b.modified.unwrap_or(SystemTime::UNIX_EPOCH).duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-                b_time.cmp(&a_time).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                let a_time = a
+                    .modified
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let b_time = b
+                    .modified
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default();
+                b_time
+                    .cmp(&a_time)
+                    .then_with(|| ukrainian_collate(&a.name).cmp(&ukrainian_collate(&b.name)))
             }
-            SortMode::Type => entry_type_label(a).cmp(&entry_type_label(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            SortMode::Type => entry_type_label(a)
+                .cmp(&entry_type_label(b))
+                .then_with(|| ukrainian_collate(&a.name).cmp(&ukrainian_collate(&b.name))),
         })
     });
+}
+
+/// Converts a string to a collation key suitable for Ukrainian alphabetical ordering.
+/// Handles uppercase/lowercase equivalence and maps Cyrillic characters to their
+/// correct position in the Ukrainian alphabet (а б в г ґ д е є ж з и і ї й к л м н о п р с т у ф х ц ч ш щ ь ю я).
+fn ukrainian_collate(s: &str) -> Vec<u8> {
+    let lower = s.to_lowercase();
+    let mut collation_key = Vec::new();
+
+    for ch in lower.chars() {
+        let sort_order: u8 = match ch {
+            'а' => 0,
+            'б' => 1,
+            'в' => 2,
+            'г' => 3,
+            'ґ' => 4,
+            'д' => 5,
+            'е' => 6,
+            'є' => 7,
+            'ж' => 8,
+            'з' => 9,
+            'и' => 10,
+            'і' => 11,
+            'ї' => 12,
+            'й' => 13,
+            'к' => 14,
+            'л' => 15,
+            'м' => 16,
+            'н' => 17,
+            'о' => 18,
+            'п' => 19,
+            'р' => 20,
+            'с' => 21,
+            'т' => 22,
+            'у' => 23,
+            'ф' => 24,
+            'х' => 25,
+            'ц' => 26,
+            'ч' => 27,
+            'ш' => 28,
+            'щ' => 29,
+            'ь' => 30,
+            'ю' => 31,
+            'я' => 32,
+            // Non-Ukrainian characters: use their UTF-8 byte representation offset beyond Ukrainian chars
+            _ => {
+                collation_key.extend_from_slice(ch.to_string().as_bytes());
+                continue;
+            }
+        };
+        collation_key.push(sort_order);
+    }
+
+    collation_key
 }
 
 /// Short type label for display and Type-sorting: a file's extension in
@@ -82,7 +158,9 @@ pub fn entry_type_label(entry: &Entry) -> String {
 /// "YYYYMMDD" - both common conventions for daily working folders.
 pub fn is_todays_date_name(name: &str) -> bool {
     let today = Local::now().date_naive();
-    name == today.format("%Y-%m-%d").to_string() || name == today.format("%Y%m%d").to_string() || name == today.format("%Y_%m_%d").to_string()
+    name == today.format("%Y-%m-%d").to_string()
+        || name == today.format("%Y%m%d").to_string()
+        || name == today.format("%Y_%m_%d").to_string()
 }
 
 /// Whether `name` should be treated as hidden. Covers both the Unix dotfile
@@ -213,9 +291,9 @@ fn collect_recursive(path: &Path, out: &mut Vec<Entry>, show_hidden: bool) -> io
 /// file name. Fails with `InvalidInput` if `src` has no file name component (e.g.
 /// the root of a filesystem), since there would be nothing to name the copy.
 pub fn copy_entry(src: &Path, dest_dir: &Path) -> io::Result<()> {
-    let file_name = src.file_name().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "no file name")
-    })?;
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
     let dest = dest_dir.join(file_name);
     if src.is_dir() {
         copy_dir_recursive(src, &dest)
@@ -245,9 +323,9 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> io::Result<()> {
 /// if the rename fails (e.g. moving across drives, common with flash disks, since
 /// `fs::rename` cannot perform a cross-filesystem move atomically).
 pub fn move_entry(src: &Path, dest_dir: &Path) -> io::Result<()> {
-    let file_name = src.file_name().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "no file name")
-    })?;
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
     let dest = dest_dir.join(file_name);
     match fs::rename(src, &dest) {
         Ok(()) => Ok(()),
@@ -295,16 +373,25 @@ fn move_to_trash(path: &Path) -> io::Result<()> {
         // macOS has no CLI trash command by default, so this approximates Trash
         // semantics by moving the file into ~/.Trash directly, appending the PID
         // to the name if something with the same name is already there.
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
         let trash = home.join(".Trash");
         let file_name = path.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "path does not have a file name")
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path does not have a file name",
+            )
         })?;
         let target = trash.join(file_name);
         if !target.exists() && fs::rename(path, &target).is_ok() {
             return Ok(());
         }
-        let unique = trash.join(format!("{}_{}", file_name.to_string_lossy(), std::process::id()));
+        let unique = trash.join(format!(
+            "{}_{}",
+            file_name.to_string_lossy(),
+            std::process::id()
+        ));
         if fs::rename(path, &unique).is_ok() {
             return Ok(());
         }
@@ -384,14 +471,22 @@ pub fn open_path(path: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(path).status()?;
-        Ok(())
+        let status = Command::new("open").arg(path).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("open failed: {}", status)))
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(path).status()?;
-        Ok(())
+        let status = Command::new("xdg-open").arg(path).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("xdg-open failed: {}", status)))
+        }
     }
 }
 
@@ -417,8 +512,8 @@ fn find_bash() -> PathBuf {
         .map(|dir| PathBuf::from(dir).join("Git\\bin\\bash.exe"));
     let local_app_data = std::env::var_os("LocalAppData")
         .map(|dir| PathBuf::from(dir).join("Programs\\Git\\bin\\bash.exe"));
-    let system32_wsl = std::env::var_os("SystemRoot")
-        .map(|dir| PathBuf::from(dir).join("System32\\bash.exe"));
+    let system32_wsl =
+        std::env::var_os("SystemRoot").map(|dir| PathBuf::from(dir).join("System32\\bash.exe"));
 
     program_dirs
         .chain(local_app_data)
@@ -449,7 +544,8 @@ pub fn run_script(path: &Path) -> io::Result<()> {
         let mut command = match ext.as_str() {
             "ps1" => {
                 let mut c = Command::new("powershell");
-                c.args(["-NoExit", "-ExecutionPolicy", "Bypass", "-File"]).arg(path);
+                c.args(["-NoExit", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(path);
                 c
             }
             "bat" | "cmd" => {
@@ -465,14 +561,26 @@ pub fn run_script(path: &Path) -> io::Result<()> {
                 c
             }
         };
-        command.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+        command
+            .current_dir(dir)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()?;
         Ok(())
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let interpreter = if ext == "ps1" { "pwsh" } else if ext == "bat" || ext == "cmd" { "sh" } else { "sh" };
-        Command::new(interpreter).arg(path).current_dir(dir).spawn()?;
+        let interpreter = if ext == "ps1" {
+            "pwsh"
+        } else if ext == "bat" || ext == "cmd" {
+            "sh"
+        } else {
+            "sh"
+        };
+        Command::new(interpreter)
+            .arg(path)
+            .current_dir(dir)
+            .spawn()?;
         Ok(())
     }
 }
@@ -527,7 +635,8 @@ pub fn is_removable_drive(path: &Path) -> io::Result<bool> {
         let removable = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &check])
             .output()?;
-        Ok(removable.status.success() && matches!(String::from_utf8_lossy(&removable.stdout).trim(), "True"))
+        Ok(removable.status.success()
+            && matches!(String::from_utf8_lossy(&removable.stdout).trim(), "True"))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -598,7 +707,9 @@ pub fn eject_drive(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let mount = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let status = Command::new("diskutil").args(["eject", mount.to_str().unwrap_or_default()]).status()?;
+        let status = Command::new("diskutil")
+            .args(["eject", mount.to_str().unwrap_or_default()])
+            .status()?;
         if status.success() {
             Ok(())
         } else {
@@ -619,16 +730,177 @@ pub fn eject_drive(path: &Path) -> io::Result<()> {
         if status.success() {
             Ok(())
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "umount failed",
-            ))
+            Err(io::Error::new(io::ErrorKind::Other, "umount failed"))
         }
     }
 }
 
 pub fn open_with(path: &Path) -> io::Result<()> {
     open_path(path)
+}
+
+/// Returns the 7-Zip-compatible executable supplied by 7-Zip, or bundled inside
+/// a PeaZip installation. 7-Zip commands are used in ZIP mode in either case.
+pub fn find_archive_backend() -> io::Result<PathBuf> {
+    for name in ["7z", "7zz", "7za"] {
+        if let Some(path) = find_on_path(name) {
+            return Ok(path);
+        }
+    }
+
+    let mut roots = Vec::new();
+    if cfg!(windows) {
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(root) = std::env::var_os(key) {
+                roots.push(PathBuf::from(&root).join("7-Zip").join("7z.exe"));
+                roots.push(PathBuf::from(root).join("PeaZip"));
+            }
+        }
+    } else {
+        roots.extend([
+            PathBuf::from("/usr/bin/7z"),
+            PathBuf::from("/usr/bin/7zz"),
+            PathBuf::from("/usr/bin/7za"),
+            PathBuf::from("/Applications/PeaZip.app/Contents"),
+            PathBuf::from("/Applications/PeaZip.app/Contents/MacOS"),
+        ]);
+    }
+
+    for candidate in roots {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        if candidate.is_dir() {
+            if let Some(found) = find_named_file(&candidate, &["7z", "7z.exe", "7za", "7za.exe"], 4)
+            {
+                return Ok(found);
+            }
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "7-Zip or PeaZip was not found. Install it or add its 7z executable to PATH.",
+    ))
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let with_exe = dir.join(format!("{name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    None
+}
+
+fn find_named_file(root: &Path, names: &[&str], depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && names
+                .iter()
+                .any(|name| path.file_name().is_some_and(|actual| actual == *name))
+        {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(found) = find_named_file(&path, names, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Creates an AES-256 password-protected ZIP archive in `destination`.
+/// Inputs are passed as literal relative names to avoid shell interpretation.
+pub fn create_zip_archive(
+    backend: &Path,
+    source: &Path,
+    destination: &Path,
+    inputs: &[PathBuf],
+    password: &str,
+) -> io::Result<PathBuf> {
+    if inputs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no files selected for archiving",
+        ));
+    }
+    let source = fs::canonicalize(source)?;
+    let destination = fs::canonicalize(destination)?;
+    let archive = next_numeric_archive_path(&destination)?;
+    let mut command = Command::new(backend);
+    command
+        .current_dir(&source)
+        .arg("a")
+        .arg("-tzip")
+        .arg("-mem=AES256")
+        .arg(format!("-p{password}"))
+        .arg(&archive);
+    for input in inputs {
+        let input = fs::canonicalize(input)?;
+        let relative = input.strip_prefix(&source).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is outside the source directory {}",
+                    input.display(),
+                    source.display()
+                ),
+            )
+        })?;
+        command.arg(relative);
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("archive command failed: {}", detail),
+        ));
+    }
+    Ok(archive)
+}
+
+fn next_numeric_archive_path(destination: &Path) -> io::Result<PathBuf> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+        .as_nanos();
+    for offset in 0..1000u128 {
+        let random = std::collections::hash_map::RandomState::new();
+        let mut hasher = random.build_hasher();
+        (now + offset).hash(&mut hasher);
+        destination.hash(&mut hasher);
+        let stem = (hasher.finish() as u128) % 10_000_000_000_000_000_000u128;
+        let path = destination.join(format!("{stem:020}.zip"));
+        if !path.exists() {
+            return Ok(path);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not choose an unused numeric archive name",
+    ))
 }
 
 /// Formats a byte count as a human-readable size (e.g. "1.5 MB"), stepping through
@@ -661,8 +933,39 @@ pub fn format_datetime(ts: Option<SystemTime>) -> String {
     };
     let secs = dur.as_secs();
     DateTime::<Utc>::from_timestamp(secs as i64, 0)
-        .map(|dt| DateTime::<Local>::from(dt).format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| {
+            DateTime::<Local>::from(dt)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_else(|| "-".to_string())
+}
+
+/// Returns the user's home directory: `%USERPROFILE%` on Windows, or
+/// `$HOME` on Unix-like systems. Falls back to the current directory if the
+/// relevant environment variable isn't set.
+pub fn get_home_dir() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    } else {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+}
+
+/// Returns the user's standard Documents folder. If it has not been created yet,
+/// the home directory is used so startup always has a readable directory.
+pub fn get_documents_dir() -> PathBuf {
+    let home = get_home_dir();
+    let documents = home.join("Documents");
+    if documents.is_dir() {
+        documents
+    } else {
+        home
+    }
 }
 
 /// Path to the small state file used to remember the last-used left/right
@@ -671,12 +974,81 @@ pub fn format_datetime(ts: Option<SystemTime>) -> String {
 /// relevant environment variable isn't set, so this never panics.
 pub fn default_state_path() -> PathBuf {
     let mut path = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     } else {
-        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     };
     path.push(".twopanel-state");
     path
+}
+
+/// Path to the local archive password presets file.
+pub fn archive_passwords_path() -> PathBuf {
+    let mut path = default_state_path();
+    path.set_file_name(".twopanel-archive-passwords");
+    path
+}
+
+/// Loads saved custom passwords. The values are intentionally kept local and
+/// are never mixed into the normal launch-path state file.
+pub fn load_archive_passwords() -> Vec<String> {
+    fs::read_to_string(archive_passwords_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn save_archive_passwords(passwords: &[String]) -> io::Result<()> {
+    let path = archive_passwords_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        use std::io::Write;
+        for password in passwords {
+            writeln!(file, "{password}")?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::write(
+            path,
+            passwords
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+pub const ARCHIVE_DATE_PRESET_COUNT: usize = 2;
+
+/// Builds the picker list: generated date passwords first, followed by saved presets.
+pub fn archive_password_presets(saved: &[String]) -> Vec<String> {
+    let mut presets = vec![
+        Local::now().format("%Y%m%d").to_string(),
+        Local::now().format("%d%m").to_string(),
+    ];
+    presets.extend(saved.iter().cloned());
+    presets
 }
 
 /// Persists the current left/right directories so the next launch can restore
@@ -687,7 +1059,10 @@ pub fn save_launch_paths(left: &Path, right: &Path) -> io::Result<()> {
     if let Some(parent) = state_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(state_path, format!("{}\n{}\n", left.display(), right.display()))
+    fs::write(
+        state_path,
+        format!("{}\n{}\n", left.display(), right.display()),
+    )
 }
 
 /// Reads back the paths saved by `save_launch_paths`. Returns an empty `Vec`
@@ -712,6 +1087,44 @@ pub fn restore_launch_paths(saved: &[PathBuf]) -> Vec<PathBuf> {
     saved.to_vec()
 }
 
+/// Selects the paths used at process startup. The left panel starts in
+/// Documents, while a detected removable volume takes priority for the right
+/// panel. Without removable media, the right panel restores its saved path.
+pub fn select_launch_paths(
+    documents: &Path,
+    saved: &[PathBuf],
+    removable_root: Option<&Path>,
+) -> (PathBuf, PathBuf) {
+    let right = saved
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| documents.to_path_buf());
+
+    (
+        documents.to_path_buf(),
+        removable_root.map(Path::to_path_buf).unwrap_or(right),
+    )
+}
+
+/// Returns the first mounted removable volume, if one is available.
+#[cfg(windows)]
+pub fn first_removable_root() -> Option<PathBuf> {
+    list_roots()
+        .into_iter()
+        .find(|root| matches!(is_removable_drive(root), Ok(true)))
+}
+
+/// Returns the first mounted removable volume, if one is available.
+/// Unix roots are collected from the standard removable-media mount locations,
+/// so everything after the filesystem root is a removable-volume candidate.
+#[cfg(unix)]
+pub fn first_removable_root() -> Option<PathBuf> {
+    list_roots()
+        .into_iter()
+        .filter(|root| root != Path::new("/"))
+        .max_by_key(|root| root.components().count())
+}
+
 /// List root paths to offer as quick jump targets: on Unix this is "/" plus
 /// common removable-media mount points; on Windows this is drive letters.
 #[cfg(unix)]
@@ -720,7 +1133,7 @@ pub fn list_roots() -> Vec<PathBuf> {
     // Removable media on Linux typically shows up one or two levels under one of
     // these bases (e.g. /media/<user>/<label> or /run/media/<user>/<label>), so
     // both the base and its immediate children are scanned.
-    for base in ["/media", "/mnt", "/run/media"] {
+    for base in ["/media", "/mnt", "/run/media", "/Volumes"] {
         let base_path = Path::new(base);
         if let Ok(rd) = fs::read_dir(base_path) {
             for e in rd.flatten() {
@@ -791,6 +1204,71 @@ mod tests {
     }
 
     #[test]
+    fn archive_presets_start_with_current_date() {
+        let presets = archive_password_presets(&["weekly".to_string()]);
+
+        assert_eq!(presets.len(), 3);
+        assert_eq!(presets[0], Local::now().format("%Y%m%d").to_string());
+        assert_eq!(presets[1], Local::now().format("%d%m").to_string());
+        assert_eq!(presets[2], "weekly");
+    }
+
+    #[test]
+    fn generated_archive_name_is_numeric_zip() {
+        let base =
+            std::env::temp_dir().join(format!("twopanel-archive-name-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let path = next_numeric_archive_path(&base).unwrap();
+        let file_name = path.file_name().unwrap().to_string_lossy();
+        let stem = file_name.strip_suffix(".zip").unwrap();
+
+        assert_eq!(stem.len(), 20);
+        assert!(stem.chars().all(|ch| ch.is_ascii_digit()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn parent_entry_stays_above_ukrainian_folders() {
+        let mut entries = vec![
+            Entry {
+                name: "Альбом".into(),
+                path: PathBuf::from("Альбом"),
+                is_dir: true,
+                size: 0,
+                modified: None,
+                is_parent: false,
+            },
+            Entry {
+                name: "..".into(),
+                path: PathBuf::from(".."),
+                is_dir: true,
+                size: 0,
+                modified: None,
+                is_parent: true,
+            },
+            Entry {
+                name: "Документи".into(),
+                path: PathBuf::from("Документи"),
+                is_dir: true,
+                size: 0,
+                modified: None,
+                is_parent: false,
+            },
+        ];
+
+        for mode in [
+            SortMode::Name,
+            SortMode::Size,
+            SortMode::Date,
+            SortMode::Type,
+        ] {
+            sort_entries(&mut entries, mode);
+            assert!(entries[0].is_parent);
+        }
+    }
+
+    #[test]
     fn default_state_paths_are_restored() {
         let saved = vec![PathBuf::from("/tmp/left"), PathBuf::from("/tmp/right")];
         let restored = restore_launch_paths(&saved);
@@ -799,10 +1277,52 @@ mod tests {
     }
 
     #[test]
+    fn removable_drive_overrides_saved_right_panel() {
+        let saved = vec![
+            PathBuf::from("/home/user/work"),
+            PathBuf::from("/old/right"),
+        ];
+
+        let (left, right) = select_launch_paths(
+            Path::new("/home/user/Documents"),
+            &saved,
+            Some(Path::new("/media/usb")),
+        );
+
+        assert_eq!(left, PathBuf::from("/home/user/Documents"));
+        assert_eq!(right, PathBuf::from("/media/usb"));
+    }
+
+    #[test]
+    fn startup_paths_keep_defaults_without_removable_drive() {
+        let (left, right) = select_launch_paths(Path::new("/home/user/Documents"), &[], None);
+
+        assert_eq!(left, PathBuf::from("/home/user/Documents"));
+        assert_eq!(right, PathBuf::from("/home/user/Documents"));
+    }
+
+    #[test]
+    fn left_panel_does_not_restore_saved_path() {
+        let saved = vec![PathBuf::from("/old/left"), PathBuf::from("/old/right")];
+
+        let (left, right) = select_launch_paths(Path::new("/home/user/Documents"), &saved, None);
+
+        assert_eq!(left, PathBuf::from("/home/user/Documents"));
+        assert_eq!(right, PathBuf::from("/old/right"));
+    }
+
+    #[test]
     fn read_dir_recursive_adds_only_one_parent_entry() {
         // Use a per-test, PID+timestamp-unique temp directory so parallel test runs
         // never collide on the same path.
-        let base = std::env::temp_dir().join(format!("twopanel-recursive-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let base = std::env::temp_dir().join(format!(
+            "twopanel-recursive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let root = base.join("root");
         let nested = root.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
@@ -810,14 +1330,24 @@ mod tests {
         let entries = read_dir_recursive(&root, true).unwrap();
         let parent_count = entries.iter().filter(|e| e.is_parent).count();
 
-        assert_eq!(parent_count, 1, "recursive listings should include a single parent entry for the root directory");
+        assert_eq!(
+            parent_count, 1,
+            "recursive listings should include a single parent entry for the root directory"
+        );
 
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
     fn hidden_files_are_filtered_by_default() {
-        let base = std::env::temp_dir().join(format!("twopanel-hidden-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let base = std::env::temp_dir().join(format!(
+            "twopanel-hidden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("visible.txt"), b"x").unwrap();
         std::fs::write(base.join(".hidden.txt"), b"x").unwrap();
@@ -846,18 +1376,30 @@ mod tests {
         // C:\ is always a fixed internal drive, never removable media, so the
         // DriveType guard rail inside eject_drive must refuse to touch it.
         let result = eject_drive(Path::new("C:\\"));
-        assert!(result.is_err(), "eject_drive must refuse to eject the system drive");
+        assert!(
+            result.is_err(),
+            "eject_drive must refuse to eject the system drive"
+        );
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("not removable media"), "unexpected error: {err}");
+        assert!(
+            err.contains("not removable media"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
     fn script_kind_recognizes_known_script_extensions() {
         for name in ["run.ps1", "run.bat", "run.CMD", "run.sh", "run.bash"] {
-            assert!(script_kind(Path::new(name)).is_some(), "{name} should be recognized as a script");
+            assert!(
+                script_kind(Path::new(name)).is_some(),
+                "{name} should be recognized as a script"
+            );
         }
         for name in ["run.txt", "run.exe", "noext"] {
-            assert!(script_kind(Path::new(name)).is_none(), "{name} should not be recognized as a script");
+            assert!(
+                script_kind(Path::new(name)).is_none(),
+                "{name} should not be recognized as a script"
+            );
         }
     }
 

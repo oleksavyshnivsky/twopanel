@@ -3,8 +3,8 @@
 //! render step a pure function of `App` (mirrored each frame in `App::run`).
 
 use crate::app::{App, Mode, SearchKind, Side, TextPrompt};
-use crate::fsops::{entry_type_label, format_datetime, human_size};
 use crate::fsops::SortMode;
+use crate::fsops::{entry_type_label, format_datetime, human_size};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -55,6 +55,20 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::ContextMenu(sel) => draw_context_menu(f, app, *sel),
         Mode::Preview(path) => draw_preview(f, path),
         Mode::ConfirmOverwrite { op, .. } => draw_overwrite_confirm(f, app, *op),
+        Mode::ConfirmSwitchToUsb(drive) => draw_usb_confirm(f, drive),
+        Mode::ArchivePassword {
+            presets, selected, ..
+        } => draw_archive_password_picker(f, presets, *selected),
+        Mode::EditArchivePassword {
+            prompt,
+            paste_error,
+            ..
+        } => draw_masked_prompt(f, "Archive password", prompt, paste_error.as_deref()),
+        Mode::ExtractPassword {
+            prompt,
+            paste_error,
+            ..
+        } => draw_masked_prompt(f, "ZIP password", prompt, paste_error.as_deref()),
         Mode::Help => draw_help(f),
         Mode::Normal => {}
     }
@@ -82,9 +96,13 @@ fn truncate_display(text: &str, max_width: usize) -> String {
         // Text was cut - make room for the ellipsis by trimming trailing characters
         // until the truncated text plus the ellipsis's one column both fit.
         while UnicodeWidthStr::width(out.as_str()) > max_width.saturating_sub(1) {
-            let Some(ch) = out.chars().last() else { break; };
+            let Some(ch) = out.chars().last() else {
+                break;
+            };
             let ch_width = UnicodeWidthStr::width(ch.to_string().as_str());
-            if ch_width == 0 { break; }
+            if ch_width == 0 {
+                break;
+            }
             out.pop();
             if UnicodeWidthStr::width(out.as_str()) + 1 <= max_width {
                 break;
@@ -106,9 +124,15 @@ fn draw_panel(f: &mut Frame, area: Rect, app: &App, side: Side) {
     };
     let is_active = app.active == side;
 
-    let title = format!(" {} ", panel.cwd.display());
+    let title = if panel.archive.is_some() {
+        format!(" ZIP: {} ", panel.cwd.display())
+    } else {
+        format!(" {} ", panel.cwd.display())
+    };
     let border_style = if is_active {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
     };
@@ -127,9 +151,19 @@ fn draw_panel(f: &mut Frame, area: Rect, app: &App, side: Side) {
     let name_col = area.width.saturating_sub(4) as usize;
     let name_width = name_col.saturating_sub(35).max(8);
 
-    let base_style = Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD);
-    let active_style = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    let col_style = |mode: SortMode| if panel.sort_mode == mode { active_style } else { base_style };
+    let base_style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD);
+    let active_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let col_style = |mode: SortMode| {
+        if panel.sort_mode == mode {
+            active_style
+        } else {
+            base_style
+        }
+    };
     let col_label = |text: &str, mode: SortMode, desc: bool| {
         if panel.sort_mode == mode {
             format!("{}{}", text, if desc { " \u{25BC}" } else { " \u{25B2}" })
@@ -139,45 +173,104 @@ fn draw_panel(f: &mut Frame, area: Rect, app: &App, side: Side) {
     };
 
     let header_line = Line::from(vec![
-        Span::styled(format!("{:<name_width$}", col_label(&app.locale.tr("name"), SortMode::Name, false)), col_style(SortMode::Name)),
+        Span::styled(
+            format!(
+                "{:<name_width$}",
+                col_label(&app.locale.tr("name"), SortMode::Name, false)
+            ),
+            col_style(SortMode::Name),
+        ),
         Span::raw(" "),
-        Span::styled(format!("{:<6}", col_label(&app.locale.tr("type"), SortMode::Type, false)), col_style(SortMode::Type)),
+        Span::styled(
+            format!(
+                "{:<6}",
+                col_label(&app.locale.tr("type"), SortMode::Type, false)
+            ),
+            col_style(SortMode::Type),
+        ),
         Span::raw(" "),
-        Span::styled(format!("{:>10}", col_label(&app.locale.tr("size"), SortMode::Size, true)), col_style(SortMode::Size)),
+        Span::styled(
+            format!(
+                "{:>10}",
+                col_label(&app.locale.tr("size"), SortMode::Size, true)
+            ),
+            col_style(SortMode::Size),
+        ),
         Span::raw(" "),
-        Span::styled(format!("{:>16}", col_label(&app.locale.tr("date"), SortMode::Date, true)), col_style(SortMode::Date)),
+        Span::styled(
+            format!(
+                "{:>16}",
+                col_label(&app.locale.tr("date"), SortMode::Date, true)
+            ),
+            col_style(SortMode::Date),
+        ),
     ]);
 
     let mut items: Vec<ListItem> = vec![ListItem::new(header_line)];
 
-    items.extend(panel.entries.iter().skip(start).take(entries_height.max(1)).enumerate().map(|(i, e)| {
-        let idx = i + start;
-        let selected = idx == panel.selected;
-        let marked = panel.selected_paths.contains(&e.path);
-        let label = if e.is_parent { "..".to_string() } else if e.is_dir { format!("[{}]", e.name) } else { e.name.clone() };
-        let type_str = if e.is_parent { String::new() } else { entry_type_label(e) };
-        let size_str = if e.is_dir { String::new() } else { human_size(e.size) };
-        let time_str = if e.is_dir { String::new() } else { format_datetime(e.modified) };
-        let display_label = truncate_display(&label, name_width);
-        let line = format!("{:<name_width$} {:<6} {:>10} {:>16}", display_label, type_str, size_str, time_str);
+    items.extend(
+        panel
+            .entries
+            .iter()
+            .skip(start)
+            .take(entries_height.max(1))
+            .enumerate()
+            .map(|(i, e)| {
+                let idx = i + start;
+                let selected = idx == panel.selected;
+                let marked = panel.selected_paths.contains(&e.path);
+                let label = if e.is_parent {
+                    "..".to_string()
+                } else if e.is_dir {
+                    format!("[{}]", e.name)
+                } else {
+                    e.name.clone()
+                };
+                let type_str = if e.is_parent {
+                    String::new()
+                } else {
+                    entry_type_label(e)
+                };
+                let size_str = if e.is_dir {
+                    String::new()
+                } else {
+                    human_size(e.size)
+                };
+                let time_str = if e.is_dir {
+                    String::new()
+                } else {
+                    format_datetime(e.modified)
+                };
+                let display_label = truncate_display(&label, name_width);
+                let line = format!(
+                    "{:<name_width$} {:<6} {:>10} {:>16}",
+                    display_label, type_str, size_str, time_str
+                );
 
-        let mut style = if e.is_dir {
-            Style::default().fg(Color::LightBlue)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        if marked {
-            style = style.fg(Color::Yellow);
-        }
-        if selected && is_active {
-            style = style.bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD);
-        } else if selected {
-            style = style.add_modifier(Modifier::UNDERLINED);
-        }
-        ListItem::new(Line::from(Span::styled(line, style)))
-    }));
+                let mut style = if e.is_dir {
+                    Style::default().fg(Color::LightBlue)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                if marked {
+                    style = style.fg(Color::Yellow);
+                }
+                if selected && is_active {
+                    style = style
+                        .bg(Color::Cyan)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD);
+                } else if selected {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                ListItem::new(Line::from(Span::styled(line, style)))
+            }),
+    );
 
-    let block = Block::default().borders(Borders::ALL).title(title).border_style(border_style);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(border_style);
     if let Some(err) = &panel.error {
         let p = Paragraph::new(format!("Error: {}", err))
             .style(Style::default().fg(Color::Red))
@@ -201,7 +294,13 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             let left_disp = left.file_name().and_then(|s| s.to_str()).unwrap_or(".");
             let right_disp = right.file_name().and_then(|s| s.to_str()).unwrap_or(".");
             let marker = if active { "*" } else { " " };
-            labels.push(format!("{}{}:{}|{}", marker, idx + 1, left_disp, right_disp));
+            labels.push(format!(
+                "{}{}:{}|{}",
+                marker,
+                idx + 1,
+                left_disp,
+                right_disp
+            ));
         }
         labels.join("   ")
     };
@@ -225,8 +324,16 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             format!("Parent: {}", full)
         } else {
             let kind = if e.is_dir { "dir" } else { "file" };
-            let size = if e.is_dir { String::new() } else { format!("{}  ", human_size(e.size)) };
-            let date = if e.is_dir { String::new() } else { format!("{}", format_datetime(e.modified)) };
+            let size = if e.is_dir {
+                String::new()
+            } else {
+                format!("{}  ", human_size(e.size))
+            };
+            let date = if e.is_dir {
+                String::new()
+            } else {
+                format!("{}", format_datetime(e.modified))
+            };
             format!("{}  [{}]  {}{}  {}", e.name, kind, size, date, full)
         }
     } else {
@@ -286,8 +393,12 @@ fn draw_prompt(f: &mut Frame, title: &str, prompt: &TextPrompt) {
     let before = prompt.text.chars().take(prompt.cursor).collect::<String>();
     let after = prompt.text.chars().skip(prompt.cursor).collect::<String>();
     let text = format!("{}\n\n> {}{}{}", title, before, "█", after);
-    let block = Block::default().borders(Borders::ALL).title(" Input (Enter=OK, Esc=cancel) ");
-    let p = Paragraph::new(text).block(block).style(Style::default().fg(Color::White));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Input (Enter=OK, Esc=cancel) ");
+    let p = Paragraph::new(text)
+        .block(block)
+        .style(Style::default().fg(Color::White));
     f.render_widget(p, area);
 }
 
@@ -300,7 +411,7 @@ fn draw_confirm(f: &mut Frame, app: &App) {
         .current()
         .map(|e| e.name.clone())
         .unwrap_or_default();
-    let text = format!("Delete \"{}\"?\n\n(y = yes, n/Esc = cancel)", name);
+    let text = format!("Delete \"{}\"?\n\n(y/Н = yes, n/Esc = cancel)", name);
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" Confirm delete ")
@@ -320,7 +431,11 @@ fn draw_message(f: &mut Frame, msg: &str) {
     // Size the box to fit the message so long errors aren't clipped.
     let area = centered_rect(70, 60, f.size());
     f.render_widget(Clear, area);
-    let title = if is_error { " Error (press any key) " } else { " Message (press any key) " };
+    let title = if is_error {
+        " Error (press any key) "
+    } else {
+        " Message (press any key) "
+    };
     let border_color = if is_error { Color::Red } else { Color::White };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -348,12 +463,33 @@ fn draw_overwrite_confirm(f: &mut Frame, app: &App, op: crate::app::TransferOp) 
         crate::app::TransferOp::Copy => "Copy",
         crate::app::TransferOp::Move => "Move",
     };
-    let text = format!("{} selected item(s) would overwrite an existing file in the target folder.\n\nContinue?\n\n(y = yes, n/Esc = cancel)\n\nCurrent: {}", action, name);
+    let text = format!("{} selected item(s) would overwrite an existing file in the target folder.\n\nContinue?\n\n(y/Н = yes, n/Esc = cancel)\n\nCurrent: {}", action, name);
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" Overwrite target? ")
         .border_style(Style::default().fg(Color::Yellow));
-    let p = Paragraph::new(text).block(block).style(Style::default().fg(Color::White));
+    let p = Paragraph::new(text)
+        .block(block)
+        .style(Style::default().fg(Color::White));
+    f.render_widget(p, area);
+}
+
+/// Draws the "new USB drive detected, switch right panel to it?" confirmation popup.
+fn draw_usb_confirm(f: &mut Frame, drive: &std::path::Path) {
+    let area = centered_rect(55, 20, f.size());
+    f.render_widget(Clear, area);
+    let drive_name = drive.display().to_string();
+    let text = format!(
+        "New USB drive detected:\n{}\n\nSwitch right panel to it?\n\n(y/Н = yes, n/Esc = cancel)",
+        drive_name
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" USB Drive Detected ")
+        .border_style(Style::default().fg(Color::Green));
+    let p = Paragraph::new(text)
+        .block(block)
+        .style(Style::default().fg(Color::White));
     f.render_widget(p, area);
 }
 
@@ -384,7 +520,7 @@ fn draw_quickjump(f: &mut Frame, app: &App, sel: usize) {
 /// Draws the Ctrl+M / right-click context menu. Item order here must stay in
 /// sync with the index-based dispatch in `events::handle_context_menu`.
 fn draw_context_menu(f: &mut Frame, app: &App, sel: usize) {
-    let area = centered_rect(40, 42, f.size());
+    let area = centered_rect(40, 48, f.size());
     f.render_widget(Clear, area);
     let items = [
         app.locale.tr("new-folder"),
@@ -394,6 +530,7 @@ fn draw_context_menu(f: &mut Frame, app: &App, sel: usize) {
         app.locale.tr("toggle-mark"),
         app.locale.tr("toggle-hidden"),
         app.locale.tr("eject-drive"),
+        app.locale.tr("archive"),
     ];
     let list: Vec<ListItem> = items
         .iter()
@@ -411,6 +548,56 @@ fn draw_context_menu(f: &mut Frame, app: &App, sel: usize) {
     f.render_widget(List::new(list).block(block), area);
 }
 
+fn draw_archive_password_picker(f: &mut Frame, presets: &[String], selected: usize) {
+    let area = centered_rect(60, 50, f.size());
+    f.render_widget(Clear, area);
+    let items = presets
+        .iter()
+        .enumerate()
+        .map(|(index, password)| {
+            let label = if index == 0 {
+                format!("Today YYYYMMDD: {password}")
+            } else if index == 1 {
+                format!("Today DDMM: {password}")
+            } else {
+                format!(
+                    "Saved preset {}: {}",
+                    index - 1,
+                    "•".repeat(password.chars().count())
+                )
+            };
+            let style = if index == selected {
+                Style::default().bg(Color::Cyan).fg(Color::Black)
+            } else {
+                Style::default()
+            };
+            ListItem::new(Line::from(Span::styled(label, style)))
+        })
+        .collect::<Vec<_>>();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" ZIP password (Enter=archive, A=add, E=edit, Del=remove, Esc=cancel) ");
+    f.render_widget(List::new(items).block(block), area);
+}
+
+fn draw_masked_prompt(f: &mut Frame, title: &str, prompt: &TextPrompt, error: Option<&str>) {
+    let area = centered_rect(60, if error.is_some() { 60 } else { 20 }, f.size());
+    f.render_widget(Clear, area);
+    let before = "•".repeat(prompt.text.chars().take(prompt.cursor).count());
+    let after = "•".repeat(prompt.text.chars().skip(prompt.cursor).count());
+    let text = format!("{title}\n\n> {before}█{after}\n{}", error.unwrap_or(""));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Password (Enter=confirm, Esc=cancel) ");
+    f.render_widget(
+        Paragraph::new(text)
+            .block(block)
+            .style(Style::default().fg(Color::White))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 /// Draws the F3 quick preview popup: the first 18 lines of the file if it's valid
 /// UTF-8 text, or a fallback message with the file's size if it looks binary/isn't
 /// decodable as text (no attempt is made to detect binary content up front - it's
@@ -418,7 +605,9 @@ fn draw_context_menu(f: &mut Frame, app: &App, sel: usize) {
 fn draw_preview(f: &mut Frame, path: &Path) {
     let area = centered_rect(70, 40, f.size());
     f.render_widget(Clear, area);
-    let block = Block::default().borders(Borders::ALL).title(" Quick preview (Esc=close) ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Quick preview (Esc=close) ");
 
     let text = match fs::read_to_string(path) {
         Ok(contents) => {
@@ -437,10 +626,16 @@ fn draw_preview(f: &mut Frame, path: &Path) {
                 preview
             }
         }
-        Err(_) => format!("Binary or non-text file: {}\n\nSize: {}", path.display(), human_size(fs::metadata(path).map(|m| m.len()).unwrap_or(0))),
+        Err(_) => format!(
+            "Binary or non-text file: {}\n\nSize: {}",
+            path.display(),
+            human_size(fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        ),
     };
 
-    let p = Paragraph::new(text).block(block).style(Style::default().fg(Color::White));
+    let p = Paragraph::new(text)
+        .block(block)
+        .style(Style::default().fg(Color::White));
     f.render_widget(p, area);
 }
 
@@ -450,7 +645,9 @@ fn draw_preview(f: &mut Frame, path: &Path) {
 fn draw_help(f: &mut Frame) {
     let area = centered_rect(70, 80, f.size());
     f.render_widget(Clear, area);
-    let block = Block::default().borders(Borders::ALL).title(" Keyboard shortcuts (any key closes) ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Keyboard shortcuts (any key closes) ");
     let text = "\
 Navigation
   \u{2191}/k \u{2193}/j       move cursor        Home/End      first/last entry
@@ -460,6 +657,7 @@ Navigation
 
 Files
   Space          mark / unmark      Ctrl+\u{2191}/\u{2193}      mark / unmark + move
+  Shift+\u{2191}/\u{2193}      select range        Ctrl+O        same path in other panel
   Ctrl+B         toggle recursive view
   F2             rename             F3            quick preview
   F4             cycle sort column  F5            copy to other panel
@@ -467,11 +665,14 @@ Files
   F8/Delete      delete             F9            jump to drive/mount
   Ctrl+F         search by name     Ctrl+Shift+F  search by content
   Ctrl+H         toggle hidden      Ctrl+E        eject drive
+  Ctrl+A         archive selected as encrypted ZIP
   Ctrl+M         context menu
 
 Other
   Ctrl+L         switch language    F1            this help
   F10/q          quit               Esc Esc       quit (double press)";
-    let p = Paragraph::new(text).block(block).style(Style::default().fg(Color::White));
+    let p = Paragraph::new(text)
+        .block(block)
+        .style(Style::default().fg(Color::White));
     f.render_widget(p, area);
 }

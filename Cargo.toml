@@ -16,4 +16,9 @@ panic = "abort"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossterm = "0.27"
 ratatui = "0.26"
+tempfile = "3"
 unicode-width = "0.1"
+zip = { version = "2.4", default-features = false, features = ["deflate", "aes-crypto"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["errhandlingapi", "sddl", "securitybaseapi", "winbase", "winnt", "winuser"] }

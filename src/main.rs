@@ -9,6 +9,7 @@
 //! terminal is restored as much as possible even if one step failed).
 
 mod app;
+mod archive;
 mod events;
 mod fsops;
 mod ui;
@@ -16,24 +17,19 @@ mod ui;
 use app::App;
 use crossterm::{
     // event::{DisableMouseCapture, EnableMouseCapture},
-    event::{DisableMouseCapture},
+    event::DisableMouseCapture,
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
-use std::path::PathBuf;
 
 fn main() {
-    // Default to the process's launch directory in both panels...
-    let mut start_left = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut start_right = start_left.clone();
-    // ...but prefer whatever was saved from the previous session, if available.
+    let documents = fsops::get_documents_dir();
     let paths = fsops::load_launch_paths();
-    if paths.len() >= 2 {
-        start_left = paths[0].clone();
-        start_right = paths[1].clone();
-    }
+    let removable_root = fsops::first_removable_root();
+    let (start_left, start_right) =
+        fsops::select_launch_paths(&documents, &paths, removable_root.as_deref());
 
     // Raw mode hands us every keypress unprocessed (no line buffering/echo), which
     // the TUI needs for arrow keys, function keys, etc. to work.
